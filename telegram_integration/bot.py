@@ -140,7 +140,14 @@ def create_application() -> Application:
 
     # concurrent_updates: долгие операции (импорт, профиль) не блокируют остальные апдейты.
     application = (
-        Application.builder().token(TELEGRAM_BOT_TOKEN).concurrent_updates(True).build()
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .concurrent_updates(True)
+        .connect_timeout(15)
+        .read_timeout(30)
+        .write_timeout(30)
+        .pool_timeout(15)
+        .build()
     )
 
     transport = TelegramTransport(application.bot)
@@ -187,6 +194,9 @@ def create_application() -> Application:
 
 
 def main():
+    import logging
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     init_db()
     # Бизнес-апдейты приходят только если их явно запросить.
     create_application().run_polling(allowed_updates=Update.ALL_TYPES)

@@ -275,11 +275,25 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         name_hint = bits[0] or None
         owner_hint = bits[1] if len(bits) > 1 and bits[1] else None
 
-    status = await message.reply_text("⏳ Читаю экспорт…")
+    status = await message.reply_text("⏳ Скачиваю файл…")
+    log.info("Импорт: получен файл %s (%s байт)", doc.file_name, doc.file_size)
     try:
-        tg_file = await doc.get_file()
-        data = bytes(await tg_file.download_as_bytearray())
-        parsed = await asyncio.to_thread(parse_export, doc.file_name or "export.html", data, owner_hint)
+        tg_file = await asyncio.wait_for(doc.get_file(), timeout=45)
+        data = bytes(await asyncio.wait_for(tg_file.download_as_bytearray(), timeout=90))
+        log.info("Импорт: скачано %s байт, разбираю", len(data))
+        await status.edit_text("⏳ Читаю экспорт…")
+        parsed = await asyncio.wait_for(
+            asyncio.to_thread(parse_export, doc.file_name or "export.html", data, owner_hint),
+            timeout=120,
+        )
+        log.info("Импорт: разобрано %s сообщений", len(parsed.messages))
+    except asyncio.TimeoutError:
+        log.error("Импорт: таймаут")
+        await status.edit_text(
+            "❌ Не дождалась ответа от Telegram или разбор завис. Пришли файл ещё раз; "
+            "если повторится — импортируй через терминал: python manage_contacts.py import файл --name \"Имя\""
+        )
+        return
     except ImportError_ as exc:
         await status.edit_text(f"❌ {exc}")
         return
