@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Protocol
 
 import config
-from ai import humanize, responder
+from ai import humanize, responder, transcribe, trim
 from memory import contacts_db as cdb
 from security.filters import CATEGORY_LABELS, classify_message, should_handoff
 
@@ -28,6 +28,7 @@ class Transport(Protocol):
     async def typing(self, contact: dict, seconds: float) -> None: ...
     async def send_text(self, contact: dict, text: str) -> int | None: ...
     async def mark_read(self, contact: dict, message_id: int | None) -> None: ...
+    async def download_file(self, file_id: str) -> bytes: ...
     async def notify_owner(
         self, contact: dict, review_id: int, incoming: str, draft: str | None, reason: str
     ) -> None: ...
@@ -45,6 +46,7 @@ class ChatState:
     phase: str = "idle"  # idle | waiting | generating | typing | sending
     dirty: bool = False
     handed_off_upto: int = 0
+    immediate: bool = False  # «общаться сейчас»: один раз пропускаем время игнора
     sent: deque = field(default_factory=lambda: deque(maxlen=40))  # (message_id, text, time)
 
 
@@ -55,9 +57,11 @@ class AutoReplyEngine:
         generate: Callable[[dict, list[dict]], responder.ReplyResult] | None = None,
         sleep: Callable[[float], Awaitable] | None = None,
         rng: random.Random | None = None,
+        transcribe_fn: Callable[[bytes, str], str] | None = None,
     ):
         self.transport = transport
         self.generate = generate or responder.generate_reply
+        self.transcribe = transcribe_fn or transcribe.transcribe_media
         self.sleep = sleep or asyncio.sleep
         self.rng = rng or random.Random()
         self.states: dict[int, ChatState] = {}
@@ -137,6 +141,7 @@ class AutoReplyEngine:
         self.state(contact_id).handed_off_upto = 0
         if not cdb.get_unanswered(contact_id):
             return False
+        self.state(contact_id).immediate = True
         self.on_contact_message(contact_id)
         return True
 
@@ -193,6 +198,11 @@ class AutoReplyEngine:
         if last_in_id <= st.handed_off_upto:
             return  # на это уже передали владельцу
 
+        incoming = await self._transcribe_pending(contact, st, incoming)
+        if incoming is None:
+            return  # не удалось расшифровать — владельцу уже передали
+        has_media = any(m.get("media_kind") for m in incoming)
+
         contents = [m["content"] for m in incoming]
         real_text = "\n".join(c for c in contents if not is_placeholder(c))
         if not real_text.strip():
@@ -206,18 +216,33 @@ class AutoReplyEngine:
             await self._handoff(contact, st, None, category, "", incoming)
             return
 
+        # Время игнора этого контакта: бот «прочитает» сообщение не раньше, чем через N после того,
+        # как оно пришло (отсчёт от первого неотвеченного; новые сообщения таймер не сбрасывают).
+        ignore = int(contact.get("read_delay_seconds") or 0)
+        if ignore and not st.immediate:
+            await self.sleep(self._ignore_remaining(incoming, ignore))
+            contact = cdb.get_contact(contact_id)
+            if not self.can_reply(contact):
+                return
+            incoming = cdb.get_unanswered(contact_id)
+            if not incoming or incoming[-1]["id"] <= st.handed_off_upto:
+                return
+            last_in_id = incoming[-1]["id"]
+        st.immediate = False
+
         since = datetime.now(timezone.utc) - timedelta(hours=1)
-        if cdb.count_agent_replies_since(contact_id, since) >= config.MAX_AUTO_REPLIES_PER_HOUR:
+        limit = self.reply_limit(contact)
+        if cdb.count_agent_replies_since(contact_id, since) >= limit:
             cdb.set_mode(contact_id, "pause")
             await self._handoff(
                 contact, st, None, "rate_limit",
-                f"режим переведён в «Пауза» (лимит {config.MAX_AUTO_REPLIES_PER_HOUR}/час)", incoming,
+                f"режим переведён в «Пауза» (лимит {limit}/час)", incoming,
             )
             return
 
         # «прочитала» → пауза → генерация → «печатает…» → отправка
-        stats = cdb.get_stats(contact)
-        await self.sleep(humanize.read_delay(stats, self.rng))
+        if not ignore:
+            await self.sleep(humanize.read_delay(cdb.get_stats(contact), self.rng))
         await self.transport.mark_read(contact, incoming[-1].get("tg_message_id"))
 
         st.phase = "generating"
@@ -226,8 +251,7 @@ class AutoReplyEngine:
         contact = cdb.get_contact(contact_id)
         if not self.can_reply(contact):
             return
-        fresh = cdb.get_unanswered(contact_id)
-        if not fresh or fresh[-1]["id"] != last_in_id:
+        if not self._unchanged(contact_id, last_in_id):
             st.dirty = True  # пока думали, написали ещё — обработаем заново
             return
 
@@ -244,8 +268,99 @@ class AutoReplyEngine:
                 )
                 return
 
+        if has_media and not result.enough_context:
+            # Голосовое/кружок без понятного контекста: человеку не отвечаем, тебе даём знать.
+            await self._handoff(
+                contact, st, "\n".join(result.parts), "no_context",
+                "ответ не отправлен; черновик ниже — на твоё усмотрение", incoming,
+            )
+            return
+
+        if has_media:
+            # Имитация «прослушала»: не отвечаем раньше, чем закончилось бы голосовое/кружок.
+            await self.sleep(self._listen_remaining(incoming))
+            contact = cdb.get_contact(contact_id)
+            if not self.can_reply(contact):
+                return
+            if not self._unchanged(contact_id, last_in_id):
+                st.dirty = True
+                return
+
         await self._send_parts(contact, st, result.parts)
         self.spawn(self._maybe_update_memory(contact_id))
+
+    # ------------------------------------------------------------ лимит, голосовые
+
+    @staticmethod
+    def reply_limit(contact: dict) -> int:
+        """Лимит автоответов в час: свой у чата, иначе общий из настроек."""
+        own = contact.get("max_replies_per_hour")
+        return int(own) if own else config.MAX_AUTO_REPLIES_PER_HOUR
+
+    @staticmethod
+    def _ignore_remaining(incoming: list[dict], delay: int, now: datetime | None = None) -> float:
+        """Сколько ещё ждать до конца времени игнора (от прихода первого неотвеченного сообщения)."""
+        now = now or datetime.now(timezone.utc)
+        try:
+            first = cdb.parse_ts(incoming[0]["sent_at"])
+        except (ValueError, KeyError, IndexError):
+            return float(delay)
+        return max(0.0, (first + timedelta(seconds=delay) - now).total_seconds())
+
+    @staticmethod
+    def _unchanged(contact_id: int, last_in_id: int) -> bool:
+        fresh = cdb.get_unanswered(contact_id)
+        return bool(fresh) and fresh[-1]["id"] == last_in_id
+
+    def _listen_remaining(self, incoming: list[dict], now: datetime | None = None) -> float:
+        """Сколько ещё ждать, чтобы ответ не ушёл раньше конца прослушивания всех голосовых/кружков.
+
+        Слушаем по порядку: следующее начинается не раньше, чем пришло и закончилось предыдущее.
+        """
+        now = now or datetime.now(timezone.utc)
+        end: datetime | None = None
+        for m in incoming:
+            duration = m.get("media_duration")
+            if not m.get("media_kind") or not duration:
+                continue
+            try:
+                arrived = cdb.parse_ts(m["sent_at"])
+            except ValueError:
+                continue
+            start = arrived if end is None or arrived > end else end
+            end = start + timedelta(seconds=min(float(duration), config.VOICE_LISTEN_MAX_SECONDS))
+        if end is None:
+            return 0.0
+        wait = (end - now).total_seconds()
+        if wait <= 0:
+            return 0.0
+        return wait + self.rng.uniform(0.0, max(0.0, config.VOICE_LISTEN_JITTER))
+
+    async def _transcribe_pending(
+        self, contact: dict, st: ChatState, incoming: list[dict]
+    ) -> list[dict] | None:
+        """Расшифровывает неразобранные голосовые/кружки. None — не вышло (владельцу передано)."""
+        pending = [
+            m for m in incoming
+            if m.get("media_kind") and m.get("media_file_id") and is_placeholder(m["content"])
+        ]
+        if not pending:
+            return incoming
+        for m in pending:
+            try:
+                duration = int(m.get("media_duration") or 0)
+                if duration > config.VOICE_MAX_SECONDS:
+                    raise ValueError(f"слишком длинное ({duration} с)")
+                data = await self.transport.download_file(m["media_file_id"])
+                text = await asyncio.to_thread(self.transcribe, data, m["media_kind"])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Расшифровка не удалась (контакт %s): %s", contact["id"], exc)
+                await self._handoff(
+                    contact, st, None, "media", f"не удалось расшифровать: {exc}", incoming
+                )
+                return None
+            cdb.set_message_content(m["id"], transcribe.labeled(m["media_kind"], text))
+        return cdb.get_unanswered(contact["id"])
 
     async def _send_parts(self, contact: dict, st: ChatState, parts: list[str]):
         for index, part in enumerate(parts):
@@ -293,7 +408,21 @@ class AutoReplyEngine:
 
     # ------------------------------------------------------------ память контакта
 
+    async def trim_history(self, contact_id: int) -> int:
+        """Оставляет последние MAX_STORED_MESSAGES сообщений, предварительно сохранив из старых факты."""
+        try:
+            return await asyncio.to_thread(trim.trim_contact_history, contact_id)
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось обрезать историю контакта %s", contact_id)
+            return 0
+
     async def _maybe_update_memory(self, contact_id: int):
+        try:
+            await self._extract_live_facts(contact_id)
+        finally:
+            await self.trim_history(contact_id)
+
+    async def _extract_live_facts(self, contact_id: int):
         try:
             contact = cdb.get_contact(contact_id)
             if not contact or cdb.count_live_since_cursor(contact) < 14:
@@ -304,16 +433,7 @@ class AutoReplyEngine:
             if not fresh:
                 return
             facts = await asyncio.to_thread(responder.extract_memory, contact, fresh)
-            for item in facts[:8]:
-                try:
-                    cdb.add_fact(
-                        contact_id,
-                        str(item.get("category", "общее"))[:80],
-                        str(item["fact"])[:1000],
-                        "auto",
-                    )
-                except ValueError:
-                    continue
+            trim.save_facts(contact_id, facts)
             cdb.update_contact(contact_id, memory_cursor=recent[-1]["id"])
         except Exception:  # noqa: BLE001
             log.exception("Не удалось обновить память контакта %s", contact_id)

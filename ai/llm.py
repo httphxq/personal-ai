@@ -17,7 +17,7 @@ def _get_client():
     return _client
 
 
-def _call(contents: str, system: str | None, json_mode: bool, temperature: float) -> str:
+def _call(contents, system: str | None, json_mode: bool, temperature: float) -> str:
     from google.genai import types
 
     cfg = {"temperature": temperature}
@@ -50,6 +50,14 @@ def _call(contents: str, system: str | None, json_mode: bool, temperature: float
 
 def generate_text(contents: str, system: str | None = None, temperature: float = 0.8) -> str:
     return _call(contents, system, False, temperature)
+
+
+def generate_media_text(prompt: str, data: bytes, mime_type: str, temperature: float = 0.1) -> str:
+    """Запрос с аудио/видео-вложением (расшифровка голосовых и кружков)."""
+    from google.genai import types
+
+    part = types.Part.from_bytes(data=data, mime_type=mime_type)
+    return _call([prompt, part], None, False, temperature)
 
 
 def extract_json(raw: str):

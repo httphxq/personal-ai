@@ -9,6 +9,24 @@ from datetime import datetime, timedelta, timezone
 
 from memory.database import execute, get_connection, is_postgres
 
+GLOBAL = 0  # contact_id для общих паттернов (действуют во всех чатах)
+MAX_PATTERN_LEN = 1500
+MAX_GLOBAL_PATTERN_LEN = 3000
+MAX_REPLIES_LIMIT = 500
+MAX_READ_DELAY = 24 * 3600
+# Варианты «времени игнора»: через сколько бот прочитает сообщение контакта (секунды).
+READ_DELAY_PRESETS = (5, 30, 60, 600, 3600, 9000)
+
+
+def format_delay(seconds: int | float) -> str:
+    """5 → «5 сек», 60 → «1 мин», 9000 → «2.5 ч»."""
+    seconds = float(seconds)
+    if seconds < 60:
+        return f"{seconds:g} сек"
+    if seconds < 3600:
+        return f"{seconds / 60:g} мин"
+    return f"{seconds / 3600:g} ч"
+
 MODES = ("auto", "careful", "pause")
 MODE_LABELS = {
     "auto": "🤖 Автономный",
@@ -46,6 +64,16 @@ def _insert_id(con, sql: str, params: tuple) -> int:
         row = execute(con, sql + " RETURNING id", params).fetchone()
         return int(row["id"])
     return int(execute(con, sql, params).lastrowid)
+
+
+def _ensure_column(con, table: str, column: str, ddl: str):
+    """Добавляет колонку в уже существующую таблицу (SQLite и Postgres)."""
+    if is_postgres():
+        con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {ddl}")
+        return
+    existing = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+    if column not in existing:
+        con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
 def init_contacts_db():
@@ -117,6 +145,12 @@ def init_contacts_db():
         con.execute(
             "CREATE TABLE IF NOT EXISTS ignored_chats (chat_id TEXT PRIMARY KEY)"
         )
+        # Миграции для баз, созданных до этой версии.
+        _ensure_column(con, "contacts", "max_replies_per_hour", "INTEGER")
+        _ensure_column(con, "contacts", "read_delay_seconds", "INTEGER")
+        _ensure_column(con, "contact_messages", "media_kind", "TEXT")
+        _ensure_column(con, "contact_messages", "media_file_id", "TEXT")
+        _ensure_column(con, "contact_messages", "media_duration", "INTEGER")
 
 
 # ---------------------------------------------------------------- settings
@@ -205,13 +239,23 @@ def update_contact(contact_id: int, **fields):
     allowed = {
         "name", "tg_chat_id", "tg_username", "bc_id", "mode", "owner_label",
         "profile_json", "stats_json", "profile_built_at", "memory_cursor",
-        "last_owner_activity_at",
+        "last_owner_activity_at", "max_replies_per_hour", "read_delay_seconds",
     }
     bad = set(fields) - allowed
     if bad:
         raise ValueError(f"Недопустимые поля: {bad}")
     if "mode" in fields and fields["mode"] not in MODES:
         raise ValueError("Недопустимый режим")
+    if fields.get("max_replies_per_hour") is not None:
+        limit = int(fields["max_replies_per_hour"])
+        if not 1 <= limit <= MAX_REPLIES_LIMIT:
+            raise ValueError(f"Лимит должен быть от 1 до {MAX_REPLIES_LIMIT} в час")
+        fields["max_replies_per_hour"] = limit
+    if fields.get("read_delay_seconds") is not None:
+        delay = int(fields["read_delay_seconds"])
+        if not 1 <= delay <= MAX_READ_DELAY:
+            raise ValueError("Время игнора должно быть от 1 секунды до 24 часов")
+        fields["read_delay_seconds"] = delay
     if not fields:
         return
     cols = ",".join(f"{k}=?" for k in fields)
@@ -317,29 +361,34 @@ def add_message(
     sent_at: datetime | str | None = None,
     source: str = "live",
     tg_message_id: int | None = None,
+    media: dict | None = None,
 ) -> bool:
-    """Сохраняет сообщение. Возвращает False, если такой дубль уже есть."""
+    """Сохраняет сообщение. Возвращает False, если такой дубль уже есть.
+
+    media — {"kind": "voice" | "video_note", "file_id": str, "duration": int}: нужно, чтобы позже
+    расшифровать голосовое/кружок и выдержать паузу «прослушивания».
+    """
     content = str(content).strip()
     if not content:
         return False
     when = sent_at if isinstance(sent_at, str) else ts(sent_at)
+    media = media or {}
+    params = (
+        int(contact_id), role, content, when, source, tg_message_id, _hash(content),
+        media.get("kind"), media.get("file_id"),
+        int(media["duration"]) if media.get("duration") is not None else None,
+    )
+    columns = (
+        "(contact_id,role,content,sent_at,source,tg_message_id,content_hash,"
+        "media_kind,media_file_id,media_duration) VALUES(?,?,?,?,?,?,?,?,?,?)"
+    )
     with get_connection() as con:
         if is_postgres():
             cur = execute(
-                con,
-                "INSERT INTO contact_messages"
-                "(contact_id,role,content,sent_at,source,tg_message_id,content_hash) "
-                "VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-                (int(contact_id), role, content, when, source, tg_message_id, _hash(content)),
+                con, "INSERT INTO contact_messages" + columns + " ON CONFLICT DO NOTHING", params
             )
         else:
-            cur = execute(
-                con,
-                "INSERT OR IGNORE INTO contact_messages"
-                "(contact_id,role,content,sent_at,source,tg_message_id,content_hash) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (int(contact_id), role, content, when, source, tg_message_id, _hash(content)),
-            )
+            cur = execute(con, "INSERT OR IGNORE INTO contact_messages" + columns, params)
         return cur.rowcount == 1
 
 
@@ -357,7 +406,8 @@ def get_recent_messages(contact_id: int, limit: int = 30) -> list[dict]:
     with get_connection() as con:
         rows = execute(
             con,
-            "SELECT id,role,content,sent_at,source,tg_message_id FROM contact_messages "
+            "SELECT id,role,content,sent_at,source,tg_message_id,"
+            "media_kind,media_file_id,media_duration FROM contact_messages "
             "WHERE contact_id=? ORDER BY sent_at DESC, id DESC LIMIT ?",
             (int(contact_id), limit),
         ).fetchall()
@@ -381,6 +431,57 @@ def count_messages(contact_id: int) -> int:
             con, "SELECT COUNT(*) AS n FROM contact_messages WHERE contact_id=?", (int(contact_id),)
         ).fetchone()
     return int(row["n"])
+
+
+def set_message_content(message_id: int, content: str):
+    """Заменяет текст сообщения (например, меткой + расшифровкой голосового)."""
+    content = str(content).strip()
+    if not content:
+        return
+    with get_connection() as con:
+        execute(
+            con,
+            "UPDATE contact_messages SET content=?, content_hash=? WHERE id=?",
+            (content, _hash(content), int(message_id)),
+        )
+
+
+def get_overflow_messages(contact_id: int, keep: int) -> list[dict]:
+    """Самые старые сообщения сверх лимита `keep` (в порядке времени). Пусто, если лимит не превышен."""
+    keep = max(1, int(keep))
+    extra = count_messages(contact_id) - keep
+    if extra <= 0:
+        return []
+    with get_connection() as con:
+        rows = execute(
+            con,
+            "SELECT id,role,content,sent_at,source FROM contact_messages "
+            "WHERE contact_id=? ORDER BY sent_at ASC, id ASC LIMIT ?",
+            (int(contact_id), extra),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_messages(contact_id: int, message_ids: list[int]) -> int:
+    ids = [int(i) for i in message_ids]
+    deleted = 0
+    for start in range(0, len(ids), 200):
+        chunk = ids[start : start + 200]
+        marks = ",".join("?" for _ in chunk)
+        with get_connection() as con:
+            cur = execute(
+                con,
+                f"DELETE FROM contact_messages WHERE contact_id=? AND id IN ({marks})",
+                (int(contact_id), *chunk),
+            )
+            deleted += cur.rowcount
+    return deleted
+
+
+def is_history_trimmed(contact: dict) -> bool:
+    """True, если из истории уже удалены старые сообщения (профиль строился по более длинной переписке)."""
+    total = int(get_stats(contact).get("messages_total") or 0)
+    return total > count_messages(contact["id"])
 
 
 def get_unanswered(contact_id: int) -> list[dict]:
@@ -524,8 +625,9 @@ def add_pattern(contact_id: int, text: str) -> int:
     text = str(text).strip()
     if not text:
         raise ValueError("Паттерн не может быть пустым")
-    if len(text) > 1500:
-        raise ValueError("Паттерн слишком длинный (максимум 1500 символов)")
+    limit = MAX_GLOBAL_PATTERN_LEN if int(contact_id) == GLOBAL else MAX_PATTERN_LEN
+    if len(text) > limit:
+        raise ValueError(f"Паттерн слишком длинный (максимум {limit} символов)")
     with get_connection() as con:
         return _insert_id(
             con,

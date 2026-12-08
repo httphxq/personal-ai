@@ -183,6 +183,9 @@ def create_application() -> Application:
     application.add_handler(CommandHandler("cancel", admin.cmd_cancel, filters=admin_only))
     application.add_handler(CommandHandler("pattern", admin.cmd_pattern, filters=admin_only))
     application.add_handler(CommandHandler("remember", admin.cmd_remember, filters=admin_only))
+    application.add_handler(CommandHandler("style", admin.cmd_style, filters=admin_only))
+    application.add_handler(CommandHandler("limit", admin.cmd_limit, filters=admin_only))
+    application.add_handler(CommandHandler("delay", admin.cmd_delay, filters=admin_only))
 
     application.add_handler(
         CallbackQueryHandler(handle_decision, pattern=r"^(approve|reject):\d+$")

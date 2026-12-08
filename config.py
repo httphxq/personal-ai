@@ -41,7 +41,15 @@ TYPING_MAX_SECONDS = _float("TYPING_MAX_SECONDS", 20.0)
 # После твоего собственного сообщения в чате бот молчит столько минут (0 — выключено).
 OWNER_TAKEOVER_MINUTES = _int("OWNER_TAKEOVER_MINUTES", 20)
 # Предохранитель от зацикливания: максимум автоответов одному контакту за час.
+# Это значение по умолчанию; для каждого чата его можно задать отдельно в боте (карточка контакта).
 MAX_AUTO_REPLIES_PER_HOUR = _int("MAX_AUTO_REPLIES_PER_HOUR", 20)
+# Сколько последних сообщений хранится по каждому контакту. Всё, что старше, удаляется,
+# но перед этим из него вытаскиваются важные факты (они хранятся отдельно). 0 — не удалять.
+MAX_STORED_MESSAGES = _int("MAX_STORED_MESSAGES", 300)
+# Голосовые и кружки: расшифровка через Gemini, пауза «прослушивания» и ограничения.
+VOICE_MAX_SECONDS = _int("VOICE_MAX_SECONDS", 600)  # длиннее — не расшифровываем, передаём тебе
+VOICE_LISTEN_MAX_SECONDS = _int("VOICE_LISTEN_MAX_SECONDS", 1200)  # потолок паузы «слушала»
+VOICE_LISTEN_JITTER = _float("VOICE_LISTEN_JITTER", 6.0)  # + случайные 0..N сек сверху
 # Сколько последних сообщений идёт в контекст и сколько примеров твоих ответов подмешивается.
 CONTEXT_MESSAGES = _int("CONTEXT_MESSAGES", 30)
 EXAMPLES_COUNT = _int("EXAMPLES_COUNT", 8)

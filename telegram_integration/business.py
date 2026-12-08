@@ -65,6 +65,11 @@ class TelegramTransport:
         except Exception as exc:  # noqa: BLE001 — нужное право могло быть не выдано
             log.info("Не удалось отметить сообщение прочитанным: %s", exc)
 
+    async def download_file(self, file_id: str) -> bytes:
+        """Скачивает файл (голосовое/кружок) по file_id. Боту доступны файлы до 20 МБ."""
+        tg_file = await self.bot.get_file(file_id)
+        return bytes(await tg_file.download_as_bytearray())
+
     async def notify_text(self, text: str) -> None:
         if not ADMIN_TELEGRAM_ID:
             return
@@ -165,6 +170,25 @@ def describe_message(msg) -> str:
     return "\n".join(parts).strip()
 
 
+MAX_MEDIA_BYTES = 20 * 1024 * 1024
+
+
+def media_info(msg) -> dict | None:
+    """Данные голосового/кружка для расшифровки и паузы «прослушивания»; None для остальных сообщений."""
+    for attr, kind in (("voice", "voice"), ("video_note", "video_note")):
+        item = getattr(msg, attr, None)
+        if not item:
+            continue
+        size = getattr(item, "file_size", None)
+        if size and size > MAX_MEDIA_BYTES:
+            return None  # бот не сможет скачать — сработает передача владельцу
+        file_id = getattr(item, "file_id", None)
+        if not file_id:
+            return None
+        return {"kind": kind, "file_id": file_id, "duration": int(getattr(item, "duration", 0) or 0)}
+    return None
+
+
 def chat_display_name(chat) -> str:
     name = " ".join(p for p in (getattr(chat, "first_name", None), getattr(chat, "last_name", None)) if p)
     return name or getattr(chat, "title", None) or getattr(chat, "username", None) or str(chat.id)
@@ -230,7 +254,10 @@ async def handle_business_message(msg, context: ContextTypes.DEFAULT_TYPE):
     username = getattr(chat, "username", None)
     if username and contact.get("tg_username") != username:
         cdb.update_contact(contact["id"], tg_username=username)
-    cdb.add_message(contact["id"], "contact", text, msg.date, source="live", tg_message_id=msg.message_id)
+    cdb.add_message(
+        contact["id"], "contact", text, msg.date, source="live", tg_message_id=msg.message_id,
+        media=media_info(msg),
+    )
     engine.on_contact_message(contact["id"])
 
 

@@ -4,6 +4,7 @@ import statistics
 from collections import Counter
 from datetime import datetime
 
+import config
 from ai.llm import generate_json
 from memory import contacts_db as cdb
 
@@ -217,6 +218,11 @@ def rebuild_for_contact(contact_id: int) -> dict:
     if not contact:
         raise ValueError("Контакт не найден")
     messages = cdb.get_all_messages(contact_id)
+    if cdb.is_history_trimmed(contact) and len(messages) <= config.MAX_STORED_MESSAGES:
+        raise ValueError(
+            f"История хранится не целиком (последние {len(messages)} сообщений), профиль по ней вышел бы "
+            "беднее нынешнего. Чтобы перестроить по полной переписке, пришли экспорт заново."
+        )
     if len(messages) < 20:
         raise ValueError("Для профиля нужно хотя бы 20 сообщений. Загрузи экспорт переписки.")
     profile, stats = build_profile(contact, messages, contact.get("owner_label") or "Я")

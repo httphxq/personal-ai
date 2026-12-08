@@ -1,7 +1,10 @@
 """Панель владельца в личке с ботом: контакты, режимы, паттерны, память, импорт переписки, передачи."""
 import asyncio
 import logging
+import re
 import secrets
+
+import config
 
 from telegram import (
     InlineKeyboardButton,
@@ -25,7 +28,18 @@ from telegram_integration.business import current_bc_id, flush_pending_first, li
 log = logging.getLogger("admin")
 
 MAX_BOT_FILE = 20 * 1024 * 1024
-CALLBACK_PATTERN = r"^(ct|md|pf|rb|pt|pa|pd|pg|mm|mf|fd|cl|rv|ln|nc|ig|im|io|gp|dc|dc2|lk|go):"
+CALLBACK_PATTERN = r"^(ct|md|pf|rb|pt|pa|pd|pg|mm|mf|fd|cl|rv|ln|nc|ig|im|io|gp|dc|dc2|lk|go|rl|rd):"
+LIMIT_PRESETS = (5, 10, 20, 40)
+
+GLOBAL_HINT = (
+    "Сюда можно описать общее для всех чатов, например:\n"
+    "• мой характер: прямая, ироничная, не люблю долгих вступлений\n"
+    "• когда можно грубить: только друзьям и только в шутку; с родственниками и по работе — никогда\n"
+    "• словечки: «ну такое», «жесть», «ладно, го»; без «Здравствуйте»\n"
+    "• чего не говорить никогда: не оправдываюсь, не обещаю конкретных дат\n"
+    "Угрозы, шантаж и унижение бот не пишет ни при каких паттернах. "
+    "Паттерн для конкретного человека всегда важнее общего."
+)
 
 HELP_TEXT = (
     "Я автоответчик для твоих личных чатов (через Telegram Business).\n\n"
@@ -42,6 +56,9 @@ HELP_TEXT = (
     "Команды:\n"
     "/contacts — контакты и режимы\n"
     "/pattern <id> <текст> — добавить паттерн контакту\n"
+    "/style — общие паттерны для всех чатов (характер, когда можно грубить, словечки); /pattern 0 <текст> — добавить\n"
+    "/limit <id> <число|default> — лимит автоответов в час для чата\n"
+    "/delay <id> <5s|30s|1m|10m|1h|2.5h|default> — время игнора: через сколько бот прочитает сообщения контакта\n"
     "/remember <id> <факт> — добавить факт в память контакта\n"
     "/status — общий статус\n"
     "/stop — остановить мою последнюю выполняющуюся команду (автоответы не трогает)\n"
@@ -49,6 +66,9 @@ HELP_TEXT = (
     "/cancel — отменить ожидание ввода\n\n"
     "Паттерн — правило для конкретного человека. Пример: «не используй эмодзи». "
     "Можно «триггер => ответ»: «спрашивает про учёбу => отвечай коротко и пошути про дедлайны».\n\n"
+    "Голосовые и кружки я расшифровываю, «слушаю» (не отвечаю раньше, чем они закончились) и отвечаю по смыслу; "
+    "если по ним и истории не понять, что ответить, человеку не пишу, а даю знать тебе.\n"
+    f"Хранится последние {config.MAX_STORED_MESSAGES} сообщений каждого контакта, важные факты — отдельно.\n\n"
     "Если ты сама пишешь в чат, я замолкаю на несколько минут и не мешаю."
 )
 
@@ -74,6 +94,34 @@ async def send_long(target_message, text: str, **kwargs):
 # ---------------------------------------------------------------- карточки
 
 
+def _limit_label(contact: dict) -> str:
+    own = contact.get("max_replies_per_hour")
+    if own:
+        return f"{own} в час (для этого чата)"
+    return f"{config.MAX_AUTO_REPLIES_PER_HOUR} в час (по умолчанию)"
+
+
+def _delay_label(contact: dict) -> str:
+    own = contact.get("read_delay_seconds")
+    if own:
+        return f"{cdb.format_delay(own)} (читает не раньше)"
+    return "по умолчанию (как ты обычно отвечаешь)"
+
+
+_DELAY_RE = re.compile(r"^(\d+(?:[.,]\d+)?)\s*(s|sec|с|сек|m|min|м|мин|h|ч|час)?$")
+
+
+def parse_delay(raw: str) -> int | None:
+    """«5s», «30 сек», «1m», «10м», «1h», «2.5h», «2,5 ч» → секунды. None — не разобрала."""
+    match = _DELAY_RE.match(raw.strip().lower())
+    if not match:
+        return None
+    value = float(match.group(1).replace(",", "."))
+    unit = (match.group(2) or "s")[0]
+    factor = {"s": 1, "с": 1, "m": 60, "м": 60, "h": 3600, "ч": 3600}[unit]
+    return int(round(value * factor))
+
+
 def contact_card_text(contact: dict) -> str:
     n_msgs = cdb.count_messages(contact["id"])
     built = contact.get("profile_built_at")
@@ -84,7 +132,9 @@ def contact_card_text(contact: dict) -> str:
         f"👤 {contact['name']}\n"
         f"Режим: {cdb.MODE_LABELS[contact['mode']]}\n"
         f"Чат: {link}\n"
-        f"Сообщений в истории: {n_msgs}\n"
+        f"Сообщений в истории: {n_msgs} (хранится до {config.MAX_STORED_MESSAGES})\n"
+        f"Лимит автоответов: {_limit_label(contact)}\n"
+        f"Время игнора: {_delay_label(contact)}\n"
         f"Профиль: {'построен ' + built[:10] if built else 'не построен'}\n"
         f"Паттернов: {len(patterns)} · фактов в памяти: {len(facts)}\n"
         f"ID: {contact['id']}"
@@ -104,6 +154,8 @@ def contact_card_keyboard(contact: dict) -> InlineKeyboardMarkup:
         [
             [mode_button("auto"), mode_button("careful"), mode_button("pause")],
             [InlineKeyboardButton("💬 Общаться вместо меня сейчас", callback_data=f"go:{cid}")],
+            [InlineKeyboardButton("⏱ Лимит ответов в час", callback_data=f"rl:{cid}")],
+            [InlineKeyboardButton("🙈 Время игнора (когда прочитает)", callback_data=f"rd:{cid}")],
             [InlineKeyboardButton(
                 "🔗 Перепривязать чат" if contact.get("tg_chat_id") else "🔗 Привязать чат",
                 callback_data=f"lk:{cid}",
@@ -128,15 +180,20 @@ def contacts_list_view() -> tuple[str, InlineKeyboardMarkup]:
     contacts = cdb.list_contacts()
     paused = cdb.is_globally_paused()
     head = "Контакты" + (" · ⛔ ОБЩАЯ ПАУЗА" if paused else "")
+    style_row = [InlineKeyboardButton("🌐 Общие паттерны (для всех чатов)", callback_data="pt:0")]
     if not contacts:
         return (
             head + "\n\nПока пусто. Пришли HTML-экспорт переписки (.html или .zip) — создам контакт.",
-            InlineKeyboardMarkup([[InlineKeyboardButton("Общая пауза" if not paused else "Снять общую паузу", callback_data=f"gp:{0 if paused else 1}")]]),
+            InlineKeyboardMarkup([
+                style_row,
+                [InlineKeyboardButton("Общая пауза" if not paused else "Снять общую паузу", callback_data=f"gp:{0 if paused else 1}")],
+            ]),
         )
     rows = [
         [InlineKeyboardButton(f"{cdb.MODE_LABELS[c['mode']].split(' ')[0]} {c['name']}", callback_data=f"ct:{c['id']}")]
         for c in contacts
     ]
+    rows.append(style_row)
     rows.append(
         [InlineKeyboardButton("▶️ Снять общую паузу" if paused else "⛔ Общая пауза", callback_data=f"gp:{0 if paused else 1}")]
     )
@@ -199,7 +256,7 @@ async def cmd_pattern(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Формат: /pattern <id контакта> <текст паттерна>\nID смотри в /contacts.")
         return
     cid, text = parsed
-    if not cdb.get_contact(cid):
+    if cid != cdb.GLOBAL and not cdb.get_contact(cid):
         await update.message.reply_text("Контакт не найден.")
         return
     try:
@@ -207,7 +264,69 @@ async def cmd_pattern(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError as exc:
         await update.message.reply_text(str(exc))
         return
-    await update.message.reply_text("Паттерн добавлен ✅")
+    await update.message.reply_text("Общий паттерн добавлен ✅" if cid == cdb.GLOBAL else "Паттерн добавлен ✅")
+
+
+async def cmd_style(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text, kb = await asyncio.to_thread(_patterns_view, cdb.GLOBAL)
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+async def cmd_delay(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args or []
+    usage = (
+        "Формат: /delay <id контакта> <время | default>\n"
+        "Например: /delay 3 30s, /delay 3 10m, /delay 3 2.5h. Варианты: 5s, 30s, 1m, 10m, 1h, 2.5h.\n"
+        "ID смотри в /contacts."
+    )
+    if len(args) != 2 or not args[0].isdigit():
+        await update.message.reply_text(usage)
+        return
+    cid = int(args[0])
+    contact = cdb.get_contact(cid)
+    if not contact:
+        await update.message.reply_text("Контакт не найден.")
+        return
+    raw = args[1].strip().lower()
+    try:
+        if raw in {"default", "d", "по_умолчанию"}:
+            cdb.update_contact(cid, read_delay_seconds=None)
+        else:
+            seconds = parse_delay(raw)
+            if seconds is None:
+                await update.message.reply_text(usage)
+                return
+            cdb.update_contact(cid, read_delay_seconds=seconds)
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
+        return
+    await update.message.reply_text(f"Время игнора для «{contact['name']}»: {_delay_label(cdb.get_contact(cid))} ✅")
+
+
+async def cmd_limit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args or []
+    usage = "Формат: /limit <id контакта> <число в час | default>\nID смотри в /contacts."
+    if len(args) != 2 or not args[0].isdigit():
+        await update.message.reply_text(usage)
+        return
+    cid = int(args[0])
+    contact = cdb.get_contact(cid)
+    if not contact:
+        await update.message.reply_text("Контакт не найден.")
+        return
+    raw = args[1].strip().lower()
+    try:
+        if raw in {"default", "d", "по_умолчанию"}:
+            cdb.update_contact(cid, max_replies_per_hour=None)
+        elif raw.isdigit():
+            cdb.update_contact(cid, max_replies_per_hour=int(raw))
+        else:
+            await update.message.reply_text(usage)
+            return
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
+        return
+    await update.message.reply_text(f"Лимит для «{contact['name']}»: {_limit_label(cdb.get_contact(cid))} ✅")
 
 
 async def cmd_remember(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -241,10 +360,16 @@ async def handle_awaited_text(update: Update, context: ContextTypes.DEFAULT_TYPE
     try:
         if kind == "pattern":
             cdb.add_pattern(ref, text)
-            await update.message.reply_text("Паттерн добавлен ✅ Ещё один? Жми «🧩 Паттерны» в карточке контакта.")
+            where = "/style" if ref == cdb.GLOBAL else "«🧩 Паттерны» в карточке контакта"
+            await update.message.reply_text(f"Паттерн добавлен ✅ Ещё один? Жми «➕ Добавить паттерн» в {where}.")
         elif kind == "fact":
             cdb.add_fact(ref, "от владельца", text, "owner")
             await update.message.reply_text("Запомнила ✅")
+        elif kind == "rate_limit":
+            if not text.isdigit():
+                raise ValueError("Нужно целое число, например 15.")
+            cdb.update_contact(ref, max_replies_per_hour=int(text))
+            await update.message.reply_text(f"Лимит: {int(text)} в час ✅")
         elif kind == "edit_review":
             await send_review_text(update.message, context, ref, text)
     except ValueError as exc:
@@ -359,6 +484,10 @@ async def finish_import(status_message, context: ContextTypes.DEFAULT_TYPE, pars
         log.exception("Ошибка построения профиля")
         tail = "Профиль не удалось построить (ошибка модели). Повтори кнопкой «Перестроить профиль»."
 
+    trimmed = await engine_of(context).trim_history(contact_id)
+    if trimmed:
+        tail += f"\nОставила последние {config.MAX_STORED_MESSAGES} сообщений, старые удалила (профиль и факты сохранены)."
+
     contact = cdb.get_contact(contact_id)
     first, last = parsed.messages[0]["sent_at"], parsed.messages[-1]["sent_at"]
     summary = (
@@ -464,13 +593,15 @@ async def cb_rebuild(query, context, args):
         await note.edit_text("❌ Ошибка модели. Попробуй позже.")
 
 
-async def cb_patterns(query, context, args):
-    contact_id = int(args[0])
-    contact = await asyncio.to_thread(cdb.get_contact, contact_id)
-    if not contact:
-        return
-    patterns = await asyncio.to_thread(cdb.get_patterns, contact_id)
-    lines = [f"🧩 Паттерны: {contact['name']}", ""]
+def _patterns_view(contact_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Список паттернов контакта; contact_id == 0 — общие паттерны для всех чатов."""
+    is_global = contact_id == cdb.GLOBAL
+    contact = None if is_global else cdb.get_contact(contact_id)
+    if not is_global and not contact:
+        return "Контакт не найден.", InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Контакты", callback_data="cl:0")]])
+    patterns = cdb.get_patterns(contact_id)
+    title = "🌐 Общие паттерны (для всех чатов)" if is_global else f"🧩 Паттерны: {contact['name']}"
+    lines = [title, ""]
     rows = []
     for p in patterns:
         mark = "✅" if p["enabled"] else "⏸"
@@ -482,16 +613,39 @@ async def cb_patterns(query, context, args):
             ]
         )
     if not patterns:
-        lines.append("Пока нет. Паттерн — правило для этого человека, например:\n"
-                     "• не используй эмодзи\n• отвечай коротко, без вопросов в конце\n"
-                     "• спрашивает про учёбу => отвечай одной фразой и меняй тему")
+        if is_global:
+            lines.append("Пока нет.\n" + GLOBAL_HINT)
+        else:
+            lines.append("Пока нет. Паттерн — правило для этого человека, например:\n"
+                         "• не используй эмодзи\n• отвечай коротко, без вопросов в конце\n"
+                         "• спрашивает про учёбу => отвечай одной фразой и меняй тему")
+    elif is_global:
+        lines.append("\nПаттерн для конкретного человека важнее общего. Угрозы и унижение бот не пишет никогда.")
     rows.append([InlineKeyboardButton("➕ Добавить паттерн", callback_data=f"pa:{contact_id}")])
-    rows.append([InlineKeyboardButton("⬅️ Карточка", callback_data=f"ct:{contact_id}")])
-    await query.edit_message_text("\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup(rows))
+    rows.append(
+        [InlineKeyboardButton("⬅️ Контакты", callback_data="cl:0")]
+        if is_global
+        else [InlineKeyboardButton("⬅️ Карточка", callback_data=f"ct:{contact_id}")]
+    )
+    return "\n".join(lines)[:3900], InlineKeyboardMarkup(rows)
+
+
+async def cb_patterns(query, context, args):
+    contact_id = int(args[0])
+    text, kb = await asyncio.to_thread(_patterns_view, contact_id)
+    await query.edit_message_text(text, reply_markup=kb)
 
 
 async def cb_pattern_add(query, context, args):
-    context.user_data["await"] = {"kind": "pattern", "id": int(args[0])}
+    contact_id = int(args[0])
+    context.user_data["await"] = {"kind": "pattern", "id": contact_id}
+    if contact_id == cdb.GLOBAL:
+        await query.message.reply_text(
+            "Пришли общий паттерн одним сообщением (до 3000 символов): описание характера, когда можно "
+            "грубить и когда нет, какие словечки использовать. Можно несколькими сообщениями по очереди — "
+            "каждый раз жми «➕ Добавить паттерн». /cancel — отмена."
+        )
+        return
     await query.message.reply_text(
         "Пришли текст паттерна одним сообщением.\n"
         "Просто правило («не используй эмодзи») или «триггер => ответ». /cancel — отмена."
@@ -506,6 +660,83 @@ async def cb_pattern_delete(query, context, args):
 async def cb_pattern_toggle(query, context, args):
     cdb.toggle_pattern(int(args[0]), int(args[1]))
     await cb_patterns(query, context, [args[0]])
+
+
+async def cb_rate_limit(query, context, args):
+    contact_id = int(args[0])
+    contact = cdb.get_contact(contact_id)
+    if not contact:
+        return
+    if len(args) > 1:
+        choice = args[1]
+        if choice == "c":
+            context.user_data["await"] = {"kind": "rate_limit", "id": contact_id}
+            await query.message.reply_text("Пришли число автоответов в час для этого чата (1–500). /cancel — отмена.")
+            return
+        try:
+            cdb.update_contact(contact_id, max_replies_per_hour=None if choice == "d" else int(choice))
+        except ValueError as exc:
+            await query.message.reply_text(str(exc))
+            return
+        contact = cdb.get_contact(contact_id)
+    row = [InlineKeyboardButton(str(n), callback_data=f"rl:{contact_id}:{n}") for n in LIMIT_PRESETS]
+    kb = InlineKeyboardMarkup(
+        [
+            row,
+            [
+                InlineKeyboardButton("✍️ Своё число", callback_data=f"rl:{contact_id}:c"),
+                InlineKeyboardButton("↩️ По умолчанию", callback_data=f"rl:{contact_id}:d"),
+            ],
+            [InlineKeyboardButton("⬅️ Карточка", callback_data=f"ct:{contact_id}")],
+        ]
+    )
+    await query.edit_message_text(
+        f"⏱ Лимит автоответов для «{contact['name']}»\n"
+        f"Сейчас: {_limit_label(contact)}\n\n"
+        "Считаются отправленные сообщения за последний час. При превышении контакт ставится на паузу, "
+        "а тебе приходит уведомление.",
+        reply_markup=kb,
+    )
+
+
+async def cb_read_delay(query, context, args):
+    contact_id = int(args[0])
+    contact = cdb.get_contact(contact_id)
+    if not contact:
+        return
+    if len(args) > 1:
+        try:
+            cdb.update_contact(
+                contact_id, read_delay_seconds=None if args[1] == "d" else int(args[1])
+            )
+        except ValueError as exc:
+            await query.message.reply_text(str(exc))
+            return
+        contact = cdb.get_contact(contact_id)
+    current = contact.get("read_delay_seconds")
+    buttons = [
+        InlineKeyboardButton(
+            ("✅ " if current == n else "") + cdb.format_delay(n), callback_data=f"rd:{contact_id}:{n}"
+        )
+        for n in cdb.READ_DELAY_PRESETS
+    ]
+    kb = InlineKeyboardMarkup(
+        [
+            buttons[:3],
+            buttons[3:],
+            [InlineKeyboardButton(("✅ " if not current else "") + "↩️ По умолчанию", callback_data=f"rd:{contact_id}:d")],
+            [InlineKeyboardButton("⬅️ Карточка", callback_data=f"ct:{contact_id}")],
+        ]
+    )
+    await query.edit_message_text(
+        f"🙈 Время игнора для «{contact['name']}»\n"
+        f"Сейчас: {_delay_label(contact)}\n\n"
+        "Бот прочитает сообщения этого контакта не раньше, чем через выбранное время после того, как пришло "
+        "первое из них, и только потом начнёт отвечать. Новые сообщения отсчёт не сбрасывают. "
+        "Деньги, интим, здоровье и «ты бот?» бот передаёт тебе сразу, без ожидания. "
+        "Кнопка «Общаться вместо меня сейчас» один раз пропускает ожидание.",
+        reply_markup=kb,
+    )
 
 
 async def cb_memory(query, context, args):
@@ -817,4 +1048,6 @@ CALLBACKS = {
     "dc2": cb_delete_confirm,
     "lk": cb_link_pick,
     "go": cb_start_now,
+    "rl": cb_rate_limit,
+    "rd": cb_read_delay,
 }

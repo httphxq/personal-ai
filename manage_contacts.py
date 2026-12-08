@@ -11,6 +11,7 @@ import argparse
 import sys
 from pathlib import Path
 
+import config
 from memory import contacts_db as cdb
 from memory.database import init_db
 
@@ -43,6 +44,11 @@ def cmd_import(args):
         return
     print("Строю профиль…")
     result = profile_ai.rebuild_for_contact(contact_id)
+    from ai.trim import trim_contact_history
+
+    trimmed = trim_contact_history(contact_id)
+    if trimmed:
+        print(f"Старые сообщения ({trimmed}) удалены, оставлены последние {config.MAX_STORED_MESSAGES}.")
     print(f"Готово. Фактов в памяти: {result['facts_added']}. Режим: пауза (включи: mode {contact_id} careful).")
 
 
