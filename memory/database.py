@@ -117,6 +117,11 @@ def init_db():
             "CREATE INDEX IF NOT EXISTS idx_drafts_status_id ON drafts(status,id)"
         )
 
+    # Таблицы автоответчика (контакты, профили, паттерны). Старые таблицы не трогаются.
+    from memory.contacts_db import init_contacts_db
+
+    init_contacts_db()
+
 
 def save_message(chat_id, role, content):
     if role not in {"user", "assistant"}:

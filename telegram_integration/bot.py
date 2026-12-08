@@ -5,12 +5,16 @@ from telegram.ext import (
     MessageHandler,
     CallbackQueryHandler,
     ContextTypes,
+    TypeHandler,
     filters,
 )
 
 from config import TELEGRAM_BOT_TOKEN, ADMIN_TELEGRAM_ID
 from memory.database import init_db, resolve_draft
 from ai.agent import process_message
+from ai.engine import AutoReplyEngine
+from telegram_integration import admin
+from telegram_integration.business import TelegramTransport, on_any_update
 
 
 def is_admin(update: Update) -> bool:
@@ -22,23 +26,28 @@ def is_admin(update: Update) -> bool:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:  # бизнес-апдейты сюда попадать не должны
+        return
     if not is_admin(update):
         await update.message.reply_text(
             "Этот помощник доступен только владельцу."
         )
         return
 
-    await update.message.reply_text(
-        "Я отдельный AI-помощник. Пришли сообщение — подготовлю черновик. "
-        "Подтверждение сохраняет его в историю, но не отправляет собеседнику."
-    )
+    await update.message.reply_text(admin.HELP_TEXT)
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Личка владельца с ботом: ввод паттерна/факта/ответа, иначе — черновик (как раньше)."""
+    if update.message is None:
+        return
     if not is_admin(update):
         await update.message.reply_text(
             "Этот помощник доступен только владельцу."
         )
+        return
+
+    if await admin.handle_awaited_text(update, context):
         return
 
     incoming = update.message.text or ""
@@ -49,7 +58,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if result["status"] == "memory_saved":
             await update.message.reply_text(
-                f"Запомнила и сохранила в память:\\n{result['fact']}"
+                f"Запомнила и сохранила в память:\n{result['fact']}"
             )
             return
 
@@ -126,25 +135,61 @@ def create_application() -> Application:
     if not ADMIN_TELEGRAM_ID:
         raise RuntimeError("Добавь ADMIN_TELEGRAM_ID в окружение")
 
-    application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    if not ADMIN_TELEGRAM_ID.lstrip("-").isdigit():
+        raise RuntimeError("ADMIN_TELEGRAM_ID должен быть числом (твой Telegram ID)")
 
-    application.add_handler(CommandHandler("start", start))
+    # concurrent_updates: долгие операции (импорт, профиль) не блокируют остальные апдейты.
+    application = (
+        Application.builder().token(TELEGRAM_BOT_TOKEN).concurrent_updates(True).build()
+    )
+
+    transport = TelegramTransport(application.bot)
+    application.bot_data["transport"] = transport
+    application.bot_data["engine"] = AutoReplyEngine(transport)
+
+    # Только личные сообщения владельца боту (не бизнес-сообщения!).
+    admin_only = (
+        filters.UpdateType.MESSAGE
+        & filters.ChatType.PRIVATE
+        & filters.User(user_id=int(ADMIN_TELEGRAM_ID))
+    )
+
+    application.add_handler(CommandHandler("start", start, filters=filters.UpdateType.MESSAGE))
+    application.add_handler(CommandHandler(["help"], admin.cmd_help, filters=admin_only))
+    application.add_handler(CommandHandler("contacts", admin.cmd_contacts, filters=admin_only))
+    application.add_handler(CommandHandler("status", admin.cmd_status, filters=admin_only))
+    application.add_handler(CommandHandler("pause_all", admin.cmd_pause_all, filters=admin_only))
+    application.add_handler(CommandHandler("resume_all", admin.cmd_resume_all, filters=admin_only))
+    application.add_handler(CommandHandler("cancel", admin.cmd_cancel, filters=admin_only))
+    application.add_handler(CommandHandler("pattern", admin.cmd_pattern, filters=admin_only))
+    application.add_handler(CommandHandler("remember", admin.cmd_remember, filters=admin_only))
+
     application.add_handler(
-        CallbackQueryHandler(
-            handle_decision,
-            pattern=r"^(approve|reject):\d+$",
+        CallbackQueryHandler(handle_decision, pattern=r"^(approve|reject):\d+$")
+    )
+    application.add_handler(
+        CallbackQueryHandler(admin.on_callback, pattern=admin.CALLBACK_PATTERN)
+    )
+    application.add_handler(
+        MessageHandler(admin_only & filters.Document.ALL, admin.on_document)
+    )
+    application.add_handler(
+        MessageHandler(
+            filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_text
         )
     )
-    application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
-    )
+
+    # Бизнес-апдейты (подключение и сообщения клиентов) — отдельная группа,
+    # чтобы не конфликтовать с обработчиками выше.
+    application.add_handler(TypeHandler(Update, on_any_update), group=1)
 
     return application
 
 
 def main():
     init_db()
-    create_application().run_polling()
+    # Бизнес-апдейты приходят только если их явно запросить.
+    create_application().run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

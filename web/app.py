@@ -69,7 +69,7 @@ async def lifespan(api_app: FastAPI):
 
 app = FastAPI(
     title="Personal AI",
-    version="1.2.0",
+    version="1.3.0",
     lifespan=lifespan,
 )
 
