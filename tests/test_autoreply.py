@@ -545,3 +545,23 @@ def test_humanize_bounds(monkeypatch):
     short = humanize.typing_duration("ок")
     long_ = humanize.typing_duration("очень длинное сообщение " * 40)
     assert 1.2 <= short < long_ <= config.TYPING_MAX_SECONDS
+
+
+def test_parse_newer_export_format():
+    """Новый формат Telegram Desktop: дата «4 December 2026, 01:07:14» и имя чата в .name.bold."""
+    from importer.telegram_html import parse_export
+
+    html = (
+        '<html><body><div class="page_header chat_header"><div class="content bubble"><div class="body">'
+        '<div class="name bold">Цветочница</div></div></div></div><div class="history">'
+        '<div class="message default clearfix"><div class="body">'
+        '<div class="pull_right date details" title="4 December 2026, 01:07:14">01:07</div>'
+        '<div class="from_name">\nЦветочница\n</div><div class="text">\nпривет\n</div></div></div>'
+        '<div class="message default clearfix"><div class="body">'
+        '<div class="pull_right date details" title="4 December 2026, 01:08:00">01:08</div>'
+        '<div class="from_name">\nAnastasiya\n</div><div class="text">\nхай\n</div></div></div>'
+        '</div></body></html>'
+    )
+    chat = parse_export("messages_3.html", html.encode())
+    assert chat.contact_name == "Цветочница" and chat.owner_name == "Anastasiya"
+    assert [m["content"] for m in chat.messages] == ["привет", "хай"]

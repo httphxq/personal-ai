@@ -68,11 +68,33 @@ def collect_html_files(filename: str, data: bytes) -> list[tuple[str, str]]:
     return out
 
 
+MONTHS = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6, "july": 7,
+    "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+    "января": 1, "февраля": 2, "марта": 3, "апреля": 4, "мая": 5, "июня": 6, "июля": 7,
+    "августа": 8, "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12,
+}
+NAMED_RE = re.compile(
+    r"(\d{1,2}) ([^\W\d_]+),? (\d{4}),? (\d{2}):(\d{2}):(\d{2})(?: UTC([+-])(\d{2}):(\d{2}))?"
+)
+ISO_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):?(\d{2}))?")
+
+
 def parse_date(raw: str, default_tz: ZoneInfo | None = None) -> datetime | None:
-    m = DATE_RE.search(raw or "")
-    if not m:
-        return None
-    day, month, year, hh, mm, ss, sign, tzh, tzm = m.groups()
+    raw = raw or ""
+    m = DATE_RE.search(raw)
+    if m:
+        day, month, year, hh, mm, ss, sign, tzh, tzm = m.groups()
+    else:
+        m = NAMED_RE.search(raw)
+        if m and m.group(2).lower() in MONTHS:
+            day, mon, year, hh, mm, ss, sign, tzh, tzm = m.groups()
+            month = MONTHS[mon.lower()]
+        else:
+            m = ISO_RE.search(raw)
+            if not m:
+                return None
+            year, month, day, hh, mm, ss, sign, tzh, tzm = m.groups()
     if sign:
         offset = timedelta(hours=int(tzh), minutes=int(tzm))
         tz = timezone(offset if sign == "+" else -offset)
@@ -128,16 +150,24 @@ def parse_html_documents(docs: list[tuple[str, str]]) -> ParsedChat:
     title = ""
     messages: list[dict] = []
     last_sender: str | None = None
+    diag = {"msg_divs": 0, "no_date": 0, "no_sender": 0, "no_content": 0, "service": 0, "sample_date": ""}
     for _, html in docs:
         soup = BeautifulSoup(html, "html.parser")
         if not title:
-            t = soup.select_one(".page_header .text.bold") or soup.select_one(".page_header .text")
+            t = (
+                soup.select_one(".page_header .name.bold")
+                or soup.select_one(".page_header .text.bold")
+                or soup.select_one(".page_header .bold")
+                or soup.select_one(".page_header .text")
+            )
             if t:
                 title = " ".join(t.get_text().split())
         for div in soup.select("div.message"):
             classes = div.get("class", [])
             if "service" in classes:
+                diag["service"] += 1
                 continue
+            diag["msg_divs"] += 1
             body = div.find("div", class_="body", recursive=False)
             if body is None:
                 continue
@@ -147,7 +177,13 @@ def parse_html_documents(docs: list[tuple[str, str]]) -> ParsedChat:
             sender = last_sender
             date_el = body.find("div", class_="date")
             sent_at = parse_date(date_el.get("title", "")) if date_el else None
-            if not sender or sent_at is None:
+            if date_el is not None and not diag["sample_date"]:
+                diag["sample_date"] = (date_el.get("title") or date_el.get_text())[:40]
+            if sent_at is None:
+                diag["no_date"] += 1
+                continue
+            if not sender:
+                diag["no_sender"] += 1
                 continue
 
             parts: list[str] = []
@@ -170,9 +206,18 @@ def parse_html_documents(docs: list[tuple[str, str]]) -> ParsedChat:
             content = "\n".join(parts).strip()
             if content:
                 messages.append({"sender": sender, "content": content, "sent_at": sent_at})
+            else:
+                diag["no_content"] += 1
 
     if not messages:
-        raise ImportError_("Не нашла сообщений в экспорте. Это точно HTML из Telegram Desktop?")
+        total = sum(len(h) for _, h in docs)
+        raise ImportError_(
+            "Не нашла сообщений в экспорте. Это должен быть messages.html из Telegram Desktop "
+            "(Экспорт истории чата → формат HTML), а не export_results.html.\n"
+            f"Диагностика: файлов {len(docs)}, размер {total // 1024} КБ, блоков сообщений {diag['msg_divs']}, "
+            f"служебных {diag['service']}, без даты {diag['no_date']}, без отправителя {diag['no_sender']}, "
+            f"пустых {diag['no_content']}, пример даты: «{diag['sample_date'] or '—'}»."
+        )
     senders: list[str] = []
     for m in messages:
         if m["sender"] not in senders:
