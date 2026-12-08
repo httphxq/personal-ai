@@ -187,6 +187,8 @@ async def on_any_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_connection(connection, context: ContextTypes.DEFAULT_TYPE):
     cdb.set_setting(f"bc:{connection.id}", str(connection.user.id))
     enabled = getattr(connection, "is_enabled", True)
+    if str(connection.user.id) == ADMIN_TELEGRAM_ID:
+        cdb.set_setting("bc_active", connection.id if enabled else "")
     transport: TelegramTransport = context.application.bot_data["transport"]
     if enabled:
         await transport.notify_text(
@@ -273,6 +275,15 @@ async def handle_unknown_chat(msg, text: str, context: ContextTypes.DEFAULT_TYPE
         ),
         reply_markup=InlineKeyboardMarkup(rows),
     )
+
+
+def current_bc_id() -> str | None:
+    """Действующее бизнес-подключение владельца (для ручной привязки)."""
+    saved = cdb.get_setting("bc_active")
+    if saved is not None:
+        return saved or None
+    # подключение было до обновления: берём из уже привязанных контактов
+    return next((c["bc_id"] for c in cdb.list_contacts() if c.get("bc_id")), None)
 
 
 def link_new_chat(contact_id: int, chat, bc_id, context: ContextTypes.DEFAULT_TYPE):

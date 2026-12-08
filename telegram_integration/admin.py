@@ -3,7 +3,15 @@ import asyncio
 import logging
 import secrets
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestUsers,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    Update,
+)
 from telegram.ext import ContextTypes
 
 from ai import profile as profile_ai
@@ -11,12 +19,13 @@ from ai.engine import AutoReplyEngine
 from config import ADMIN_TELEGRAM_ID
 from importer.telegram_html import ImportError_, ParsedChat, parse_export, set_owner, to_db_items
 from memory import contacts_db as cdb
-from telegram_integration.business import flush_pending_first, link_new_chat, split_text
+from telegram_integration import stoppable
+from telegram_integration.business import current_bc_id, flush_pending_first, link_new_chat, split_text
 
 log = logging.getLogger("admin")
 
 MAX_BOT_FILE = 20 * 1024 * 1024
-CALLBACK_PATTERN = r"^(ct|md|pf|rb|pt|pa|pd|pg|mm|mf|fd|cl|rv|ln|nc|ig|im|io|gp|dc|dc2):"
+CALLBACK_PATTERN = r"^(ct|md|pf|rb|pt|pa|pd|pg|mm|mf|fd|cl|rv|ln|nc|ig|im|io|gp|dc|dc2|lk|go):"
 
 HELP_TEXT = (
     "Я автоответчик для твоих личных чатов (через Telegram Business).\n\n"
@@ -35,6 +44,7 @@ HELP_TEXT = (
     "/pattern <id> <текст> — добавить паттерн контакту\n"
     "/remember <id> <факт> — добавить факт в память контакта\n"
     "/status — общий статус\n"
+    "/stop — остановить мою последнюю выполняющуюся команду (автоответы не трогает)\n"
     "/pause_all, /resume_all — аварийная пауза для всех\n"
     "/cancel — отменить ожидание ввода\n\n"
     "Паттерн — правило для конкретного человека. Пример: «не используй эмодзи». "
@@ -93,6 +103,11 @@ def contact_card_keyboard(contact: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [mode_button("auto"), mode_button("careful"), mode_button("pause")],
+            [InlineKeyboardButton("💬 Общаться вместо меня сейчас", callback_data=f"go:{cid}")],
+            [InlineKeyboardButton(
+                "🔗 Перепривязать чат" if contact.get("tg_chat_id") else "🔗 Привязать чат",
+                callback_data=f"lk:{cid}",
+            )],
             [
                 InlineKeyboardButton("📋 Профиль", callback_data=f"pf:{cid}"),
                 InlineKeyboardButton("🧠 Память", callback_data=f"mm:{cid}"),
@@ -138,19 +153,21 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_contacts(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text, kb = contacts_list_view()
+    text, kb = await asyncio.to_thread(contacts_list_view)
     await update.message.reply_text(text, reply_markup=kb)
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    contacts = cdb.list_contacts()
+    contacts, paused, reviews = await asyncio.to_thread(
+        lambda: (cdb.list_contacts(), cdb.is_globally_paused(), cdb.pending_reviews_count())
+    )
     counts = {m: sum(1 for c in contacts if c["mode"] == m) for m in cdb.MODES}
     engine = engine_of(context)
     await update.message.reply_text(
-        f"Общая пауза: {'ДА ⛔' if cdb.is_globally_paused() else 'нет'}\n"
+        f"Общая пауза: {'ДА ⛔' if paused else 'нет'}\n"
         f"Контактов: {len(contacts)} (🤖 {counts['auto']} · 🛡 {counts['careful']} · ⏸ {counts['pause']})\n"
         f"Ответов в обработке сейчас: {engine.active_count()}\n"
-        f"Ждут твоего решения: {cdb.pending_reviews_count()}"
+        f"Ждут твоего решения: {reviews}"
     )
 
 
@@ -377,18 +394,26 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except KeyError:
         return
     try:
-        await handler(query, context, parts[1:])
+        coro = handler(query, context, parts[1:])
+        if action == "rv":  # отправку ответа не прерываем: иначе непонятно, ушло ли сообщение
+            await coro
+        else:
+            await stoppable.run(context, CALLBACK_NAMES.get(action, "действие с кнопки"), coro)
     except Exception:  # noqa: BLE001
         log.exception("Ошибка callback %s", query.data)
         await query.message.reply_text("Не получилось выполнить действие. Подробности в логах.")
 
 
 async def _show_card(query, contact_id: int):
-    contact = cdb.get_contact(contact_id)
-    if not contact:
+    def view():
+        contact = cdb.get_contact(contact_id)
+        return (contact_card_text(contact), contact_card_keyboard(contact)) if contact else None
+
+    result = await asyncio.to_thread(view)
+    if not result:
         await query.message.reply_text("Контакт не найден.")
         return
-    await query.edit_message_text(contact_card_text(contact), reply_markup=contact_card_keyboard(contact))
+    await query.edit_message_text(result[0], reply_markup=result[1])
 
 
 async def cb_contact(query, context, args):
@@ -396,7 +421,7 @@ async def cb_contact(query, context, args):
 
 
 async def cb_list(query, context, args):
-    text, kb = contacts_list_view()
+    text, kb = await asyncio.to_thread(contacts_list_view)
     await query.edit_message_text(text, reply_markup=kb)
 
 
@@ -419,7 +444,7 @@ async def cb_mode(query, context, args):
 
 
 async def cb_profile(query, context, args):
-    contact = cdb.get_contact(int(args[0]))
+    contact = await asyncio.to_thread(cdb.get_contact, int(args[0]))
     if not contact:
         return
     text = profile_ai.render_profile(cdb.get_profile(contact), cdb.get_stats(contact))
@@ -441,10 +466,10 @@ async def cb_rebuild(query, context, args):
 
 async def cb_patterns(query, context, args):
     contact_id = int(args[0])
-    contact = cdb.get_contact(contact_id)
+    contact = await asyncio.to_thread(cdb.get_contact, contact_id)
     if not contact:
         return
-    patterns = cdb.get_patterns(contact_id)
+    patterns = await asyncio.to_thread(cdb.get_patterns, contact_id)
     lines = [f"🧩 Паттерны: {contact['name']}", ""]
     rows = []
     for p in patterns:
@@ -485,10 +510,10 @@ async def cb_pattern_toggle(query, context, args):
 
 async def cb_memory(query, context, args):
     contact_id = int(args[0])
-    contact = cdb.get_contact(contact_id)
+    contact = await asyncio.to_thread(cdb.get_contact, contact_id)
     if not contact:
         return
-    facts = cdb.get_facts_for(contact_id)
+    facts = await asyncio.to_thread(cdb.get_facts_for, contact_id)
     lines = [f"🧠 Память: {contact['name']}", ""]
     rows = []
     for f in facts[:30]:
@@ -640,6 +665,126 @@ async def cb_delete_confirm(query, context, args):
     await cb_list(query, context, [])
 
 
+# ---------------------------------------------------------------- ручная привязка и «общаться сейчас»
+
+CANCEL_LINK = "Отмена привязки"
+
+
+async def cb_link_pick(query, context, args):
+    contact = cdb.get_contact(int(args[0]))
+    if not contact:
+        return
+    context.user_data.pop("await", None)
+    context.user_data["link_contact"] = contact["id"]
+    keyboard = ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(
+                "👤 Выбрать человека",
+                request_users=KeyboardButtonRequestUsers(
+                    request_id=1, user_is_bot=False, request_name=True, request_username=True
+                ),
+            )],
+            [KeyboardButton(CANCEL_LINK)],
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+    await query.message.reply_text(
+        f"С кем связать контакт «{contact['name']}»? Нажми кнопку внизу и выбери человека.",
+        reply_markup=keyboard,
+    )
+
+
+async def on_users_shared(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    contact_id = context.user_data.pop("link_contact", None)
+    contact = cdb.get_contact(contact_id) if contact_id else None
+    if not contact:
+        await message.reply_text(
+            "Открой карточку контакта и нажми «Привязать чат» ещё раз.", reply_markup=ReplyKeyboardRemove()
+        )
+        return
+    user = message.users_shared.users[0]
+    chat_id = user.user_id
+    previous = cdb.get_contact_by_chat(chat_id)
+    pending = context.application.bot_data.get("pending_first", {}).get(str(chat_id), [])
+    bc_id = (pending[-1][3] if pending else None) or current_bc_id() or contact.get("bc_id")
+    if previous and previous["id"] != contact["id"]:
+        state = engine_of(context).state(previous["id"])
+        if state.task and not state.task.done() and state.phase != "sending":
+            state.task.cancel()
+    cdb.link_chat(contact["id"], chat_id, user.username, bc_id)
+    cdb.unignore_chat(chat_id)
+    flush_pending_first(contact["id"], chat_id, context)
+    note = f"🔗 Чат привязан к «{contact['name']}»."
+    if previous and previous["id"] != contact["id"]:
+        note += (
+            f"\nОн был привязан к «{previous['name']}» — оттуда отвязала. "
+            "Паттерны и память того контакта остались в нём: перенеси нужные."
+        )
+    if not bc_id:
+        note += "\nБизнес-подключение пока не вижу: отвечать смогу после первого сообщения от этого человека."
+    await message.reply_text(note, reply_markup=ReplyKeyboardRemove())
+    fresh = cdb.get_contact(contact["id"])
+    await message.reply_text(contact_card_text(fresh), reply_markup=contact_card_keyboard(fresh))
+
+
+async def cb_start_now(query, context, args):
+    contact_id = int(args[0])
+    contact = cdb.get_contact(contact_id)
+    if not contact:
+        return
+    if not contact.get("tg_chat_id"):
+        await query.message.reply_text("Сначала нажми «Привязать чат».")
+        return
+    if not contact.get("bc_id"):
+        bc_id = current_bc_id()
+        if not bc_id:
+            await query.message.reply_text(
+                "Нет бизнес-подключения. Проверь Telegram Business → Чат-боты и дождись сообщения от человека."
+            )
+            return
+        cdb.update_contact(contact_id, bc_id=bc_id)
+    if cdb.is_globally_paused():
+        await query.message.reply_text("Включена общая пауза. Сними её: /resume_all")
+        return
+    notes = []
+    if contact["mode"] == "pause":
+        cdb.set_mode(contact_id, "careful")
+        notes.append("Контакт был на паузе — включила осторожный режим.")
+    if engine_of(context).start_now(contact_id):
+        notes.append("Отвечаю на неотвеченные сообщения (обычно в пределах пары минут).")
+    else:
+        notes.append("Неотвеченных сообщений нет — отвечу на следующее без ожидания.")
+    await query.message.reply_text(f"💬 {contact['name']}: " + " ".join(notes))
+    await _show_card(query, contact_id)
+
+
+async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    label = stoppable.stop_last(context)
+    waiting = context.user_data.pop("await", None)
+    linking = context.user_data.pop("link_contact", None)
+    if label:
+        text = f"⏹ Остановила: {label}. Автоответы контактам продолжают работать."
+    elif waiting or linking:
+        text = "⏹ Отменила ожидание ввода."
+    else:
+        text = "Сейчас нет команд, которые можно остановить."
+    await update.message.reply_text(text, reply_markup=ReplyKeyboardRemove() if linking else None)
+
+
+CALLBACK_NAMES = {
+    "ct": "карточка контакта",
+    "cl": "список контактов",
+    "pf": "просмотр профиля",
+    "mm": "просмотр памяти",
+    "pt": "просмотр паттернов",
+    "rb": "перестройка профиля",
+    "im": "смена ролей и перестройка профиля",
+    "io": "импорт переписки",
+}
+
+
 class _FakeChat:
     """Минимум полей чата для привязки по callback (имя/ник нам уже не важны)."""
 
@@ -670,4 +815,6 @@ CALLBACKS = {
     "gp": cb_global_pause,
     "dc": cb_delete_ask,
     "dc2": cb_delete_confirm,
+    "lk": cb_link_pick,
+    "go": cb_start_now,
 }

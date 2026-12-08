@@ -131,6 +131,15 @@ class AutoReplyEngine:
             st.task.cancel()
         return True
 
+    def start_now(self, contact_id: int) -> bool:
+        """Снимает паузу после твоих сообщений и отвечает на неотвеченное. False, если отвечать не на что."""
+        cdb.update_contact(contact_id, last_owner_activity_at=None)
+        self.state(contact_id).handed_off_upto = 0
+        if not cdb.get_unanswered(contact_id):
+            return False
+        self.on_contact_message(contact_id)
+        return True
+
     def _start(self, contact_id: int):
         st = self.state(contact_id)
         task = asyncio.create_task(self._run(contact_id))

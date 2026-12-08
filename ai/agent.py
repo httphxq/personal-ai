@@ -8,7 +8,7 @@ from memory.context import get_context
 from memory.database import save_draft, save_message, save_fact
 from security.filters import classify_message
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 120_000})
 
 
 def extract_remember_fact(message: str):

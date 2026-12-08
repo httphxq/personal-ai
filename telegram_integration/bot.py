@@ -1,4 +1,6 @@
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+import asyncio
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -13,7 +15,7 @@ from config import TELEGRAM_BOT_TOKEN, ADMIN_TELEGRAM_ID
 from memory.database import init_db, resolve_draft
 from ai.agent import process_message
 from ai.engine import AutoReplyEngine
-from telegram_integration import admin
+from telegram_integration import admin, stoppable
 from telegram_integration.business import TelegramTransport, on_any_update
 
 
@@ -47,6 +49,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if update.message.text == admin.CANCEL_LINK:
+        context.user_data.pop("link_contact", None)
+        await update.message.reply_text("Ок, не привязываю.", reply_markup=ReplyKeyboardRemove())
+        return
+
     if await admin.handle_awaited_text(update, context):
         return
 
@@ -54,7 +61,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
 
     try:
-        result = process_message(chat_id, incoming)
+        result = await stoppable.run(
+            context, "подготовка черновика", asyncio.to_thread(process_message, chat_id, incoming)
+        )
+        if result is None:  # остановлено через /stop
+            return
 
         if result["status"] == "memory_saved":
             await update.message.reply_text(
@@ -163,10 +174,12 @@ def create_application() -> Application:
 
     application.add_handler(CommandHandler("start", start, filters=filters.UpdateType.MESSAGE))
     application.add_handler(CommandHandler(["help"], admin.cmd_help, filters=admin_only))
-    application.add_handler(CommandHandler("contacts", admin.cmd_contacts, filters=admin_only))
-    application.add_handler(CommandHandler("status", admin.cmd_status, filters=admin_only))
+    application.add_handler(CommandHandler("contacts", stoppable.wrap("список контактов", admin.cmd_contacts), filters=admin_only))
+    application.add_handler(CommandHandler("status", stoppable.wrap("статус", admin.cmd_status), filters=admin_only))
     application.add_handler(CommandHandler("pause_all", admin.cmd_pause_all, filters=admin_only))
     application.add_handler(CommandHandler("resume_all", admin.cmd_resume_all, filters=admin_only))
+    application.add_handler(CommandHandler("stop", admin.cmd_stop, filters=admin_only))
+    application.add_handler(MessageHandler(admin_only & filters.StatusUpdate.USERS_SHARED, admin.on_users_shared))
     application.add_handler(CommandHandler("cancel", admin.cmd_cancel, filters=admin_only))
     application.add_handler(CommandHandler("pattern", admin.cmd_pattern, filters=admin_only))
     application.add_handler(CommandHandler("remember", admin.cmd_remember, filters=admin_only))
@@ -178,7 +191,7 @@ def create_application() -> Application:
         CallbackQueryHandler(admin.on_callback, pattern=admin.CALLBACK_PATTERN)
     )
     application.add_handler(
-        MessageHandler(admin_only & filters.Document.ALL, admin.on_document)
+        MessageHandler(admin_only & filters.Document.ALL, stoppable.wrap("импорт переписки", admin.on_document))
     )
     application.add_handler(
         MessageHandler(
