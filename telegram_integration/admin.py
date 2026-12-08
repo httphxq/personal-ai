@@ -366,7 +366,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update):
         await query.answer("Нет доступа", show_alert=True)
         return
-    await query.answer()
+    try:
+        await query.answer()
+    except Exception as exc:  # noqa: BLE001 — «Query is too old»: кнопку нажали давно, действие всё равно выполняем
+        log.info("callback answer не удался: %s", exc)
     parts = query.data.split(":")
     action = parts[0]
     try:

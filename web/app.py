@@ -112,7 +112,9 @@ async def telegram_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Invalid update")
 
     update = Update.de_json(payload, telegram_app.bot)
-    await telegram_app.process_update(update)
+    # В очередь, а не inline: долгие операции (импорт, профиль, паузы «печатает…») не должны
+    # держать HTTP-ответ, иначе Telegram решит, что вебхук завис, и пришлёт апдейт повторно.
+    await telegram_app.update_queue.put(update)
 
     return {"ok": True}
 
