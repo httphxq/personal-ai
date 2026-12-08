@@ -47,6 +47,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         result = process_message(chat_id, incoming)
 
+        if result["status"] == "memory_saved":
+            await update.message.reply_text(
+                f"Запомнила и сохранила в память:\\n{result['fact']}"
+            )
+            return
+
         if result["status"] == "needs_review":
             await update.message.reply_text(
                 f"Нужно твоё решение ({result['category']}): "

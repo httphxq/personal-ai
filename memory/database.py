@@ -261,11 +261,6 @@ def resolve_draft(draft_id, status):
             execute(
                 con,
                 "INSERT INTO messages(chat_id,role,content,created_at) VALUES(?,?,?,?)",
-                (row["chat_id"], "user", row["incoming"], timestamp),
-            )
-            execute(
-                con,
-                "INSERT INTO messages(chat_id,role,content,created_at) VALUES(?,?,?,?)",
                 (row["chat_id"], "assistant", row["draft"], timestamp),
             )
 
