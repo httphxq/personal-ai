@@ -15,6 +15,7 @@ from telegram import (
     ReplyKeyboardRemove,
     Update,
 )
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from ai import profile as profile_ai
@@ -572,7 +573,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await coro
         else:
             await stoppable.run(context, CALLBACK_NAMES.get(action, "действие с кнопки"), coro)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, BadRequest) and "message is not modified" in str(exc).lower():
+            return  # повторное нажатие: на экране уже то же самое
         log.exception("Ошибка callback %s", query.data)
         await query.message.reply_text("Не получилось выполнить действие. Подробности в логах.")
 

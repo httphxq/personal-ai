@@ -67,6 +67,7 @@ class AutoReplyEngine:
         self.rng = rng or random.Random()
         self.states: dict[int, ChatState] = {}
         self._background: set[asyncio.Task] = set()
+        self._trimming: set[int] = set()
 
     # ------------------------------------------------------------ состояние
 
@@ -161,6 +162,7 @@ class AutoReplyEngine:
 
     def on_contact_message(self, contact_id: int):
         """Вызывать после сохранения входящего сообщения. Запускает (или перезапускает) обработку."""
+        self.schedule_cap(contact_id)  # и на паузе, и во время отбоя
         contact = cdb.get_contact(contact_id)
         if not self.can_reply(contact):
             return
@@ -175,6 +177,7 @@ class AutoReplyEngine:
             return False
         cdb.add_message(contact_id, "me", text, sent_at, source="owner", tg_message_id=message_id)
         cdb.update_contact(contact_id, last_owner_activity_at=cdb.ts())
+        self.schedule_cap(contact_id)
         st = self.state(contact_id)
         if st.task and not st.task.done() and st.phase != "sending":
             st.task.cancel()
@@ -461,6 +464,28 @@ class AutoReplyEngine:
         await self.transport.notify_owner(contact, review_id, text, draft, reason)
 
     # ------------------------------------------------------------ память контакта
+
+    def schedule_cap(self, contact_id: int):
+        """Если сообщений стало больше лимита — удаляет старые в фоне."""
+        limit = config.MAX_STORED_MESSAGES
+        if limit <= 0 or contact_id in self._trimming or cdb.count_messages(contact_id) <= limit:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._trimming.add(contact_id)
+        self.spawn(self._cap(contact_id, limit))
+
+    async def _cap(self, contact_id: int, limit: int):
+        try:
+            # с запасом 20, чтобы не вызывать модель для фактов на каждое сообщение
+            keep = max(1, limit - 20)
+            await asyncio.to_thread(trim.trim_contact_history, contact_id, keep)
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось обрезать историю контакта %s", contact_id)
+        finally:
+            self._trimming.discard(contact_id)
 
     async def trim_history(self, contact_id: int) -> int:
         """Оставляет последние MAX_STORED_MESSAGES сообщений, предварительно сохранив из старых факты."""

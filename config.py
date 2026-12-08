@@ -51,7 +51,7 @@ VOICE_MAX_SECONDS = _int("VOICE_MAX_SECONDS", 600)  # длиннее — не р
 VOICE_LISTEN_MAX_SECONDS = _int("VOICE_LISTEN_MAX_SECONDS", 1200)  # потолок паузы «слушала»
 VOICE_LISTEN_JITTER = _float("VOICE_LISTEN_JITTER", 6.0)  # + случайные 0..N сек сверху
 # Сколько последних сообщений идёт в контекст и сколько примеров твоих ответов подмешивается.
-CONTEXT_MESSAGES = _int("CONTEXT_MESSAGES", 30)
+CONTEXT_MESSAGES = max(20, _int("CONTEXT_MESSAGES", 30))  # не меньше 20
 EXAMPLES_COUNT = _int("EXAMPLES_COUNT", 8)
 
 if not GEMINI_API_KEY:

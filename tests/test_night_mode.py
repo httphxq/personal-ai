@@ -65,3 +65,28 @@ def test_new_presets_labels():
         "7 мин", "13 мин", "27 мин", "52 мин", "1 ч 47 мин", "2 ч 17 мин", "2.5 ч"]
     from telegram_integration import admin
     assert admin.parse_delay("1h47m") == 6420 and admin.parse_delay("2ч 17 мин") == 8220
+
+
+def test_repeated_button_press_is_silent(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from telegram.error import BadRequest
+    from telegram_integration import admin
+
+    replies = []
+
+    async def same(query, context, args):
+        raise BadRequest("Message is not modified: same content")
+
+    async def answer(*a, **k):
+        pass
+
+    async def reply_text(text, **k):
+        replies.append(text)
+
+    monkeypatch.setattr(admin, "is_admin_user", lambda u: True)
+    monkeypatch.setitem(admin.CALLBACKS, "ct", same)
+    query = SimpleNamespace(data="ct:7", answer=answer, message=SimpleNamespace(reply_text=reply_text))
+    context = SimpleNamespace(application=SimpleNamespace(bot_data={}))
+    asyncio.run(admin.on_callback(SimpleNamespace(callback_query=query), context))
+    assert replies == []

@@ -13,6 +13,7 @@ GLOBAL = 0  # contact_id для общих паттернов (действую�
 MAX_PATTERN_LEN = 1500
 MAX_GLOBAL_PATTERN_LEN = 3000
 MAX_REPLIES_LIMIT = 500
+MAX_FACTS = 300  # «моментов» на один чат
 MAX_READ_DELAY = 24 * 3600
 # Варианты «времени игнора»: через сколько бот прочитает сообщение контакта (секунды).
 READ_DELAY_PRESETS = (5, 30, 60, 420, 600, 780, 1620, 3120, 3600, 6420, 8220, 9000)
@@ -594,7 +595,39 @@ def add_fact(contact_id: int, category: str, fact: str, source: str = "owner") -
                 "VALUES(?,?,?,?,?)",
                 (int(contact_id), category, fact, source, ts()),
             )
-        return cur.rowcount == 1
+        added = cur.rowcount == 1
+    if added:
+        cap_facts(contact_id)
+    return added
+
+
+def cap_facts(contact_id: int):
+    """Оставляет не больше MAX_FACTS: сначала удаляются старые авто/импорт, написанное тобой — последним."""
+    with get_connection() as con:
+        rows = execute(
+            con,
+            "SELECT id FROM contact_facts WHERE contact_id=? "
+            "ORDER BY CASE WHEN source='owner' THEN 0 ELSE 1 END, id DESC",
+            (int(contact_id),),
+        ).fetchall()
+        for row in rows[MAX_FACTS:]:
+            execute(con, "DELETE FROM contact_facts WHERE id=?", (row["id"],))
+
+
+def update_fact(contact_id: int, fact_id: int, text: str) -> bool:
+    """Правка текста владельцем. Источник становится owner, чтобы перестройка профиля не стёрла правку."""
+    text = str(text).strip()
+    if not text or len(text) > 1000:
+        raise ValueError("Текст: от 1 до 1000 символов")
+    facts = get_facts_for(contact_id)
+    current = next((f for f in facts if f["id"] == int(fact_id)), None)
+    if not current:
+        return False
+    if any(f["id"] != current["id"] and f["category"] == current["category"] and f["fact"] == text for f in facts):
+        raise ValueError("Такой момент уже есть")
+    with get_connection() as con:
+        execute(con, "UPDATE contact_facts SET fact=?, source='owner' WHERE id=?", (text, current["id"]))
+    return True
 
 
 def get_facts_for(contact_id: int) -> list[dict]:

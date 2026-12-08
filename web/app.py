@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from telegram import Update
 
 from config import APP_SECRET, TELEGRAM_BOT_TOKEN, ADMIN_TELEGRAM_ID, WEBHOOK_SECRET
+from memory import contacts_db as cdb
 from memory.database import init_db, get_facts, save_fact, delete_fact, get_drafts, resolve_draft, update_draft, get_messages
 from ai.agent import process_message
 from telegram_integration.bot import create_application
@@ -194,6 +195,36 @@ def reject_draft(draft_id: int):
 def chat_history(chat_id: str, limit: int = 50):
     return get_messages(chat_id, limit)
 
+class MomentRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+
+
+@api.get("/moments")
+def list_moments():
+    return [
+        {"contact_id": c["id"], "name": c["name"], "facts": cdb.get_facts_for(c["id"])}
+        for c in cdb.list_contacts()
+    ]
+
+
+@api.patch("/moments/{contact_id}/{fact_id}")
+def edit_moment(contact_id: int, fact_id: int, request: MomentRequest):
+    try:
+        found = cdb.update_fact(contact_id, fact_id, request.text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not found:
+        raise HTTPException(status_code=404, detail="Момент не найден")
+    return {"status": "updated"}
+
+
+@api.delete("/moments/{contact_id}/{fact_id}")
+def remove_moment(contact_id: int, fact_id: int):
+    if not cdb.delete_fact_for(contact_id, fact_id):
+        raise HTTPException(status_code=404, detail="Момент не найден")
+    return {"status": "deleted"}
+
+
 app.include_router(api)
 
 DASHBOARD_HTML = r"""<!doctype html>
@@ -216,7 +247,9 @@ button.secondary{background:#343743;color:var(--text)}button.danger{background:#
 <section class="panel"><h2>Подключение</h2><label class="hint" for="key">API-ключ (APP_SECRET)</label>
 <div class="row"><input id="key" type="password" autocomplete="off" placeholder="Вставь свой API-ключ"><button onclick="connect()">Подключить</button><button class="secondary" onclick="disconnect()">Отключить</button></div>
 <div class="hint">Ключ хранится только в памяти этой вкладки.</div><div id="message" class="status"></div></section>
-<div class="layout"><div>
+<div class="row"><button class="secondary" onclick="tab(false)">Главная</button><button class="secondary" onclick="tab(true)">Моменты</button></div>
+<section class="panel" id="momentsTab" hidden><h2>Важные моменты</h2><input id="search" placeholder="Поиск по имени или тексту" oninput="drawMoments()"><button class="secondary" onclick="loadMoments()">Обновить</button><div id="moments"></div></section>
+<div class="layout" id="mainTab"><div>
 <section class="panel"><h2>Создать черновик</h2><label class="hint">ID диалога</label><input id="chat" value="vlad">
 <label class="hint">Входящее сообщение</label><textarea id="incoming" placeholder="Вставь сообщение"></textarea>
 <button onclick="createDraft()">Сгенерировать ответ</button><div id="generation" class="status"></div></section>
@@ -247,5 +280,17 @@ async function loadDrafts(){try{const rows=await api("/drafts?status=pending");$
 async function addFact(){try{await api("/facts",{method:"POST",body:JSON.stringify({category:$("category").value,fact:$("fact").value})});$("fact").value="";say("Факт сохранён");await loadFacts()}catch(e){say(e.message)}}
 async function loadFacts(){try{const rows=await api("/facts");$("facts").innerHTML="";rows.forEach(f=>{const el=document.createElement("div");el.className="item";const p=document.createElement("p");p.textContent="["+f.category+"] "+f.fact;const b=document.createElement("button");b.className="danger";b.textContent="Удалить";b.onclick=async()=>{try{await api("/facts/"+f.id,{method:"DELETE"});await loadFacts()}catch(e){say(e.message)}};el.append(p,b);$("facts").append(el)});if(!rows.length)$("facts").textContent="Память пока пуста."}catch(e){$("facts").textContent=e.message}}
 async function loadHistory(){try{const id=encodeURIComponent($("historyChat").value.trim());const rows=await api("/history/"+id);$("history").innerHTML="";rows.forEach(m=>{const el=document.createElement("div");el.className="item";const p=document.createElement("p");p.textContent=(m.role==="user"?"Собеседник: ":"Подтверждённый ответ: ")+m.content;el.append(p);$("history").append(el)});if(!rows.length)$("history").textContent="История пуста."}catch(e){$("history").textContent=e.message}}
+let moments=[];
+function tab(m){$("momentsTab").hidden=!m;$("mainTab").style.display=m?"none":"";if(m)loadMoments()}
+async function loadMoments(){try{moments=await api("/moments");drawMoments()}catch(e){$("moments").textContent=e.message}}
+function drawMoments(){const q=$("search").value.trim().toLowerCase(),box=$("moments");box.innerHTML="";
+ moments.forEach(c=>c.facts.forEach(f=>{if(q&&!(c.name+" "+f.fact).toLowerCase().includes(q))return;
+ const el=document.createElement("div");el.className="item";const t=document.createElement("div");t.className="tag";t.textContent=c.name+" · "+f.category;
+ const a=document.createElement("textarea");a.value=f.fact;a.maxLength=1000;a.style.minHeight="60px";
+ const path="/moments/"+c.contact_id+"/"+f.id,note=document.createElement("span");note.className="tag";
+ const s=document.createElement("button");s.textContent="Сохранить";s.onclick=async()=>{try{await api(path,{method:"PATCH",body:JSON.stringify({text:a.value})});f.fact=a.value.trim();note.textContent="Сохранено"}catch(e){note.textContent=e.message}};
+ const d=document.createElement("button");d.className="danger";d.textContent="Удалить";d.onclick=async()=>{if(!confirm("Удалить этот момент?"))return;try{await api(path,{method:"DELETE"});c.facts=c.facts.filter(x=>x!==f);el.remove()}catch(e){note.textContent=e.message}};
+ el.append(t,a,s,d,note);box.append(el)}));
+ if(!box.children.length)box.textContent="Ничего нет."}
 async function refreshAll(){await Promise.all([loadDrafts(),loadFacts()])}
 </script></body></html>"""
