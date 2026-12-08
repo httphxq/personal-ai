@@ -15,7 +15,7 @@ MAX_GLOBAL_PATTERN_LEN = 3000
 MAX_REPLIES_LIMIT = 500
 MAX_READ_DELAY = 24 * 3600
 # Варианты «времени игнора»: через сколько бот прочитает сообщение контакта (секунды).
-READ_DELAY_PRESETS = (5, 30, 60, 600, 3600, 9000)
+READ_DELAY_PRESETS = (5, 30, 60, 420, 600, 780, 1620, 3120, 3600, 6420, 8220, 9000)
 
 
 def format_delay(seconds: int | float) -> str:
@@ -25,6 +25,9 @@ def format_delay(seconds: int | float) -> str:
         return f"{seconds:g} сек"
     if seconds < 3600:
         return f"{seconds / 60:g} мин"
+    if seconds % 1800:  # неровное время: «1 ч 47 мин», а не «1.78333 ч»
+        hours, rest = divmod(int(seconds), 3600)
+        return f"{hours} ч {rest // 60} мин" if rest // 60 else f"{hours} ч"
     return f"{seconds / 3600:g} ч"
 
 MODES = ("auto", "careful", "pause")
@@ -186,6 +189,15 @@ def is_globally_paused() -> bool:
 
 def set_global_pause(paused: bool):
     set_setting("global_pause", "1" if paused else "0")
+
+
+def sleep_started_at() -> str | None:
+    """Когда нажали «Отбой»; None — бот не спит."""
+    return get_setting("night_since", "") or None
+
+
+def is_sleeping() -> bool:
+    return sleep_started_at() is not None
 
 
 # ---------------------------------------------------------------- contacts

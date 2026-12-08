@@ -178,6 +178,8 @@ def create_application() -> Application:
     application.add_handler(CommandHandler("status", stoppable.wrap("статус", admin.cmd_status), filters=admin_only))
     application.add_handler(CommandHandler("pause_all", admin.cmd_pause_all, filters=admin_only))
     application.add_handler(CommandHandler("resume_all", admin.cmd_resume_all, filters=admin_only))
+    application.add_handler(CommandHandler("sleep", admin.cmd_sleep, filters=admin_only))
+    application.add_handler(CommandHandler("wake", admin.cmd_wake, filters=admin_only))
     application.add_handler(CommandHandler("stop", admin.cmd_stop, filters=admin_only))
     application.add_handler(MessageHandler(admin_only & filters.StatusUpdate.USERS_SHARED, admin.on_users_shared))
     application.add_handler(CommandHandler("cancel", admin.cmd_cancel, filters=admin_only))

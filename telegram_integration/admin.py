@@ -28,7 +28,7 @@ from telegram_integration.business import current_bc_id, flush_pending_first, li
 log = logging.getLogger("admin")
 
 MAX_BOT_FILE = 20 * 1024 * 1024
-CALLBACK_PATTERN = r"^(ct|md|pf|rb|pt|pa|pd|pg|mm|mf|fd|cl|rv|ln|nc|ig|im|io|gp|dc|dc2|lk|go|rl|rd):"
+CALLBACK_PATTERN = r"^(ct|md|pf|rb|pt|pa|pd|pg|mm|mf|fd|cl|rv|ln|nc|ig|im|io|gp|dc|dc2|lk|go|rl|rd|nt):"
 LIMIT_PRESETS = (5, 10, 20, 40)
 
 GLOBAL_HINT = (
@@ -63,6 +63,7 @@ HELP_TEXT = (
     "/status — общий статус\n"
     "/stop — остановить мою последнюю выполняющуюся команду (автоответы не трогает)\n"
     "/pause_all, /resume_all — аварийная пауза для всех\n"
+    "/sleep, /wake — отбой (никому не пишу) и подъём (сразу отвечаю всем, кто ждёт)\n"
     "/cancel — отменить ожидание ввода\n\n"
     "Паттерн — правило для конкретного человека. Пример: «не используй эмодзи». "
     "Можно «триггер => ответ»: «спрашивает про учёбу => отвечай коротко и пошути про дедлайны».\n\n"
@@ -108,11 +109,15 @@ def _delay_label(contact: dict) -> str:
     return "по умолчанию (как ты обычно отвечаешь)"
 
 
+_COMPOUND_RE = re.compile(r"^(\d+)\s*(?:h|ч|час)\s*(\d+)\s*(?:m|min|м|мин)?$")
 _DELAY_RE = re.compile(r"^(\d+(?:[.,]\d+)?)\s*(s|sec|с|сек|m|min|м|мин|h|ч|час)?$")
 
 
 def parse_delay(raw: str) -> int | None:
-    """«5s», «30 сек», «1m», «10м», «1h», «2.5h», «2,5 ч» → секунды. None — не разобрала."""
+    """«5s», «30 сек», «1m», «10м», «1h», «2.5h», «2,5 ч», «1h47m», «2ч 17мин» → секунды. None — не разобрала."""
+    compound = _COMPOUND_RE.match(raw.strip().lower())
+    if compound:
+        return int(compound.group(1)) * 3600 + int(compound.group(2)) * 60
     match = _DELAY_RE.match(raw.strip().lower())
     if not match:
         return None
@@ -179,12 +184,17 @@ def contact_card_keyboard(contact: dict) -> InlineKeyboardMarkup:
 def contacts_list_view() -> tuple[str, InlineKeyboardMarkup]:
     contacts = cdb.list_contacts()
     paused = cdb.is_globally_paused()
-    head = "Контакты" + (" · ⛔ ОБЩАЯ ПАУЗА" if paused else "")
+    head = "Контакты" + (" · ⛔ ОБЩАЯ ПАУЗА" if paused else "") + (" · 🌙 ОТБОЙ" if cdb.is_sleeping() else "")
+    night_row = [
+        InlineKeyboardButton("🌙 Отбой", callback_data="nt:1"),
+        InlineKeyboardButton("☀️ Подъём", callback_data="nt:0"),
+    ]
     style_row = [InlineKeyboardButton("🌐 Общие паттерны (для всех чатов)", callback_data="pt:0")]
     if not contacts:
         return (
             head + "\n\nПока пусто. Пришли HTML-экспорт переписки (.html или .zip) — создам контакт.",
             InlineKeyboardMarkup([
+                night_row,
                 style_row,
                 [InlineKeyboardButton("Общая пауза" if not paused else "Снять общую паузу", callback_data=f"gp:{0 if paused else 1}")],
             ]),
@@ -193,6 +203,7 @@ def contacts_list_view() -> tuple[str, InlineKeyboardMarkup]:
         [InlineKeyboardButton(f"{cdb.MODE_LABELS[c['mode']].split(' ')[0]} {c['name']}", callback_data=f"ct:{c['id']}")]
         for c in contacts
     ]
+    rows.append(night_row)
     rows.append(style_row)
     rows.append(
         [InlineKeyboardButton("▶️ Снять общую паузу" if paused else "⛔ Общая пауза", callback_data=f"gp:{0 if paused else 1}")]
@@ -222,6 +233,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     engine = engine_of(context)
     await update.message.reply_text(
         f"Общая пауза: {'ДА ⛔' if paused else 'нет'}\n"
+        f"Отбой: {'ДА 🌙' if cdb.is_sleeping() else 'нет'}\n"
         f"Контактов: {len(contacts)} (🤖 {counts['auto']} · 🛡 {counts['careful']} · ⏸ {counts['pause']})\n"
         f"Ответов в обработке сейчас: {engine.active_count()}\n"
         f"Ждут твоего решения: {reviews}"
@@ -237,6 +249,38 @@ async def cmd_pause_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_resume_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cdb.set_global_pause(False)
     await update.message.reply_text("▶️ Общая пауза снята. Режимы контактов действуют как настроены.")
+
+
+def _switch_night(context: ContextTypes.DEFAULT_TYPE, sleep: bool) -> str:
+    engine = engine_of(context)
+    if sleep:
+        engine.go_to_sleep()
+        return "🌙 Отбой. Никому не пишу и не читаю сообщения до подъёма."
+    if not cdb.is_sleeping():
+        return "☀️ Я и так не сплю."
+    count = engine.wake_up()
+    text = f"☀️ Подъём. Сразу читаю и отвечаю, чатов в очереди: {count}."
+    if cdb.is_globally_paused():
+        text += " Но включена общая пауза — сними её: /resume_all"
+    return text
+
+
+async def cmd_sleep(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(_switch_night(context, True))
+
+
+async def cmd_wake(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(_switch_night(context, False))
+
+
+async def cb_night(query, context, args):
+    await query.message.reply_text(_switch_night(context, args[0] == "1"))
+    text, kb = await asyncio.to_thread(contacts_list_view)
+    if text != getattr(query.message, "text", None):
+        try:
+            await query.edit_message_text(text, reply_markup=kb)
+        except Exception as exc:  # noqa: BLE001 — «message is not modified»
+            log.info("список не обновлён: %s", exc)
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -279,7 +323,7 @@ async def cmd_delay(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Например: /delay 3 30s, /delay 3 10m, /delay 3 2.5h. Варианты: 5s, 30s, 1m, 10m, 1h, 2.5h.\n"
         "ID смотри в /contacts."
     )
-    if len(args) != 2 or not args[0].isdigit():
+    if len(args) < 2 or not args[0].isdigit():
         await update.message.reply_text(usage)
         return
     cid = int(args[0])
@@ -287,7 +331,7 @@ async def cmd_delay(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not contact:
         await update.message.reply_text("Контакт не найден.")
         return
-    raw = args[1].strip().lower()
+    raw = " ".join(args[1:]).strip().lower()
     try:
         if raw in {"default", "d", "по_умолчанию"}:
             cdb.update_contact(cid, read_delay_seconds=None)
@@ -722,8 +766,7 @@ async def cb_read_delay(query, context, args):
     ]
     kb = InlineKeyboardMarkup(
         [
-            buttons[:3],
-            buttons[3:],
+            *[buttons[i:i + 3] for i in range(0, len(buttons), 3)],
             [InlineKeyboardButton(("✅ " if not current else "") + "↩️ По умолчанию", callback_data=f"rd:{contact_id}:d")],
             [InlineKeyboardButton("⬅️ Карточка", callback_data=f"ct:{contact_id}")],
         ]
@@ -979,6 +1022,9 @@ async def cb_start_now(query, context, args):
     if cdb.is_globally_paused():
         await query.message.reply_text("Включена общая пауза. Сними её: /resume_all")
         return
+    if cdb.is_sleeping():
+        await query.message.reply_text("Сейчас отбой. Сначала нажми «☀️ Подъём» (/wake).")
+        return
     notes = []
     if contact["mode"] == "pause":
         cdb.set_mode(contact_id, "careful")
@@ -1050,4 +1096,5 @@ CALLBACKS = {
     "go": cb_start_now,
     "rl": cb_rate_limit,
     "rd": cb_read_delay,
+    "nt": cb_night,
 }

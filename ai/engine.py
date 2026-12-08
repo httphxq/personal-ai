@@ -47,6 +47,7 @@ class ChatState:
     dirty: bool = False
     handed_off_upto: int = 0
     immediate: bool = False  # «общаться сейчас»: один раз пропускаем время игнора
+    wake: bool = False  # «подъём»: читаем и отвечаем без пауз, только на эту пачку сообщений
     sent: deque = field(default_factory=lambda: deque(maxlen=40))  # (message_id, text, time)
 
 
@@ -84,7 +85,7 @@ class AutoReplyEngine:
     def can_reply(self, contact: dict | None) -> bool:
         if not contact or contact["mode"] == "pause":
             return False
-        if cdb.is_globally_paused():
+        if cdb.is_globally_paused() or cdb.is_sleeping():
             return False
         if not contact.get("tg_chat_id") or not contact.get("bc_id"):
             return False
@@ -95,6 +96,50 @@ class AutoReplyEngine:
         for st in self.states.values():
             if st.task and not st.task.done() and st.phase != "sending":
                 st.task.cancel()
+
+    # ------------------------------------------------------------ отбой / подъём
+
+    def go_to_sleep(self):
+        """«Отбой»: бот никому не пишет и не читает. Запоминает, кому не успел ответить."""
+        if cdb.is_sleeping():
+            return
+        waiting = [str(cid) for cid, st in self.states.items() if st.task and not st.task.done()]
+        cdb.set_setting("night_waiting", ",".join(waiting))
+        cdb.set_setting("night_since", cdb.ts())
+        for st in self.states.values():
+            st.wake = False
+            st.dirty = False
+        self.cancel_all()
+
+    def wake_up(self) -> int:
+        """«Подъём»: сразу отвечает всем, кто ждёт. Возвращает число таких чатов."""
+        since = cdb.sleep_started_at()
+        if since is None:
+            return 0
+        waiting = set((cdb.get_setting("night_waiting", "") or "").split(","))
+        cdb.set_setting("night_since", "")
+        cdb.set_setting("night_waiting", "")
+        count = 0
+        for contact in cdb.list_contacts():
+            cid = contact["id"]
+            incoming = cdb.get_unanswered(cid)
+            if not incoming:
+                continue
+            # старую переписку без ответа не трогаем: только ночные и прерванные отбоем
+            arrived_at_night = cdb.parse_ts(incoming[-1]["sent_at"]) >= cdb.parse_ts(since)
+            if not arrived_at_night and str(cid) not in waiting:
+                continue
+            if contact["mode"] == "pause":
+                continue
+            cdb.update_contact(cid, last_owner_activity_at=None)
+            if not self.can_reply(cdb.get_contact(cid)):
+                continue
+            st = self.state(cid)
+            self._cancel_pending(st)
+            st.wake = True
+            self._start(cid)
+            count += 1
+        return count
 
     def active_count(self) -> int:
         return sum(1 for st in self.states.values() if st.task and not st.task.done())
@@ -166,6 +211,8 @@ class AutoReplyEngine:
         st.phase = "waiting"
         try:
             await self._pipeline(contact_id, st)
+            if st.task is me and not st.dirty:
+                st.wake = False
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -186,7 +233,8 @@ class AutoReplyEngine:
                         self._start(contact_id)
 
     async def _pipeline(self, contact_id: int, st: ChatState):
-        await self.sleep(config.DEBOUNCE_SECONDS)  # ждём, пока человек допишет серию сообщений
+        if not st.wake:
+            await self.sleep(config.DEBOUNCE_SECONDS)  # ждём, пока человек допишет серию сообщений
 
         contact = cdb.get_contact(contact_id)
         if not self.can_reply(contact):
@@ -197,6 +245,8 @@ class AutoReplyEngine:
         last_in_id = incoming[-1]["id"]
         if last_in_id <= st.handed_off_upto:
             return  # на это уже передали владельцу
+        if st.wake:
+            await self.transport.mark_read(contact, incoming[-1].get("tg_message_id"))
 
         incoming = await self._transcribe_pending(contact, st, incoming)
         if incoming is None:
@@ -219,7 +269,7 @@ class AutoReplyEngine:
         # Время игнора этого контакта: бот «прочитает» сообщение не раньше, чем через N после того,
         # как оно пришло (отсчёт от первого неотвеченного; новые сообщения таймер не сбрасывают).
         ignore = int(contact.get("read_delay_seconds") or 0)
-        if ignore and not st.immediate:
+        if ignore and not st.immediate and not st.wake:
             await self.sleep(self._ignore_remaining(incoming, ignore))
             contact = cdb.get_contact(contact_id)
             if not self.can_reply(contact):
@@ -241,9 +291,10 @@ class AutoReplyEngine:
             return
 
         # «прочитала» → пауза → генерация → «печатает…» → отправка
-        if not ignore:
-            await self.sleep(humanize.read_delay(cdb.get_stats(contact), self.rng))
-        await self.transport.mark_read(contact, incoming[-1].get("tg_message_id"))
+        if not st.wake:
+            if not ignore:
+                await self.sleep(humanize.read_delay(cdb.get_stats(contact), self.rng))
+            await self.transport.mark_read(contact, incoming[-1].get("tg_message_id"))
 
         st.phase = "generating"
         result = await asyncio.to_thread(self.generate, contact, incoming)
@@ -276,7 +327,7 @@ class AutoReplyEngine:
             )
             return
 
-        if has_media:
+        if has_media and not st.wake:
             # Имитация «прослушала»: не отвечаем раньше, чем закончилось бы голосовое/кружок.
             await self.sleep(self._listen_remaining(incoming))
             contact = cdb.get_contact(contact_id)
@@ -367,7 +418,10 @@ class AutoReplyEngine:
             if index == 0:
                 st.phase = "typing"  # до первой отправки ответ ещё можно отменить
             await self.transport.typing(contact, humanize.typing_duration(part, self.rng))
+            if cdb.is_sleeping():
+                return  # «Отбой» нажали, пока отправляли по частям
             st.phase = "sending"
+            st.wake = False  # на следующие сообщения собеседника снова действует время игнора
             message_id = await self.transport.send_text(contact, part)
             cdb.add_message(contact["id"], "me", part, source="agent", tg_message_id=message_id)
             self.remember_sent(contact["id"], message_id, part)

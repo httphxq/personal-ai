@@ -591,5 +591,6 @@ def test_ignore_delay_validation_and_format(tmp_path, monkeypatch):
     cdb.update_contact(cid, read_delay_seconds=None)
     assert cdb.get_contact(cid)["read_delay_seconds"] is None
     assert [cdb.format_delay(n) for n in cdb.READ_DELAY_PRESETS] == [
-        "5 сек", "30 сек", "1 мин", "10 мин", "1 ч", "2.5 ч"
+        "5 сек", "30 сек", "1 мин", "7 мин", "10 мин", "13 мин", "27 мин", "52 мин", "1 ч",
+        "1 ч 47 мин", "2 ч 17 мин", "2.5 ч",
     ]
