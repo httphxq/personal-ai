@@ -31,3 +31,5 @@ backups/
 
 # Git
 .git/
+.neon
+node_modules/

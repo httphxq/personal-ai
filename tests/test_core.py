@@ -23,6 +23,7 @@ def test_relationship_requires_review():
 
 
 def setup_db(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "")
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
     db.init_db()
 

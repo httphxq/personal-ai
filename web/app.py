@@ -1,12 +1,17 @@
+import os
 import secrets
-from fastapi import FastAPI, HTTPException, Depends, Security, APIRouter
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Depends, Security, APIRouter, Request
 from fastapi.responses import HTMLResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
+from telegram import Update
 
-from config import APP_SECRET
+from config import APP_SECRET, TELEGRAM_BOT_TOKEN, ADMIN_TELEGRAM_ID, WEBHOOK_SECRET
 from memory.database import init_db, get_facts, save_fact, delete_fact, get_drafts, resolve_draft, update_draft, get_messages
 from ai.agent import process_message
+from telegram_integration.bot import create_application
 
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
@@ -16,12 +21,100 @@ def verify_api_key(api_key: str | None = Security(api_key_header)):
     if not api_key or not secrets.compare_digest(api_key, APP_SECRET):
         raise HTTPException(status_code=401, detail="Неверный или отсутствующий API-ключ")
 
-app = FastAPI(title="Personal AI", version="1.1.0")
+@asynccontextmanager
+async def lifespan(api_app: FastAPI):
+    init_db()
+
+    telegram_app = None
+    initialized = False
+    started = False
+
+    public_url = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+
+    try:
+        if public_url:
+            if not TELEGRAM_BOT_TOKEN or not ADMIN_TELEGRAM_ID:
+                raise RuntimeError(
+                    "На Render нужны TELEGRAM_BOT_TOKEN и ADMIN_TELEGRAM_ID"
+                )
+
+            if not WEBHOOK_SECRET:
+                raise RuntimeError(
+                    "На Render не настроен WEBHOOK_SECRET"
+                )
+
+            telegram_app = create_application()
+            await telegram_app.initialize()
+            initialized = True
+
+            await telegram_app.start()
+            started = True
+
+            await telegram_app.bot.set_webhook(
+                url=f"{public_url}/telegram/webhook",
+                secret_token=WEBHOOK_SECRET,
+                allowed_updates=Update.ALL_TYPES,
+            )
+
+        api_app.state.telegram_app = telegram_app
+        yield
+
+    finally:
+        if telegram_app is not None:
+            if started:
+                await telegram_app.stop()
+            if initialized:
+                await telegram_app.shutdown()
+
+
+app = FastAPI(
+    title="Personal AI",
+    version="1.2.0",
+    lifespan=lifespan,
+)
+
 api = APIRouter(dependencies=[Depends(verify_api_key)])
 
-@app.on_event("startup")
-def startup():
-    init_db()
+
+@app.post("/telegram/webhook", include_in_schema=False)
+async def telegram_webhook(request: Request):
+    if not WEBHOOK_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Webhook не настроен",
+        )
+
+    received_secret = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token",
+        "",
+    )
+
+    if not received_secret or not secrets.compare_digest(
+        received_secret,
+        WEBHOOK_SECRET,
+    ):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    telegram_app = getattr(request.app.state, "telegram_app", None)
+
+    if telegram_app is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Telegram application недоступен",
+        )
+
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid update")
+
+    update = Update.de_json(payload, telegram_app.bot)
+    await telegram_app.process_update(update)
+
+    return {"ok": True}
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 @app.get("/ui", response_class=HTMLResponse, include_in_schema=False)
