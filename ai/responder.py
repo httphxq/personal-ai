@@ -86,8 +86,17 @@ def format_history(messages: list[dict], contact_name: str, tz: ZoneInfo) -> str
     return "\n".join(lines)
 
 
-def build_prompt(contact: dict, incoming: list[dict], now: datetime | None = None) -> str:
-    """Собирает пользовательскую часть запроса. incoming — неотвеченные сообщения собеседника."""
+def build_prompt(
+    contact: dict,
+    incoming: list[dict],
+    now: datetime | None = None,
+    sim_history: list[dict] | None = None,
+) -> str:
+    """Собирает пользовательскую часть запроса. incoming — неотвеченные сообщения собеседника.
+
+    sim_history — переписка симулятора (хранится только в памяти бота): дописывается к реальной истории,
+    чтобы бот держал контекст тренировочного диалога, не записывая его в настоящую историю контакта.
+    """
     tz = ZoneInfo(config.TIMEZONE)
     now = now or datetime.now(timezone.utc)
     profile = cdb.get_profile(contact)
@@ -96,6 +105,8 @@ def build_prompt(contact: dict, incoming: list[dict], now: datetime | None = Non
     patterns = cdb.get_patterns(contact["id"], only_enabled=True)
     global_patterns = cdb.get_patterns(cdb.GLOBAL, only_enabled=True)
     recent = cdb.get_recent_messages(contact["id"], config.CONTEXT_MESSAGES)
+    if sim_history:
+        recent = (recent + list(sim_history))[-config.CONTEXT_MESSAGES:]
     pool = cdb.get_all_messages(contact["id"]) if stats.get("messages_total", 0) else recent
     incoming_text = "\n".join(m["content"] for m in incoming)
     examples = select_examples(pool, incoming_text, config.EXAMPLES_COUNT)
@@ -205,11 +216,17 @@ def enforce_patterns(
     )
 
 
-def generate_reply(contact: dict, incoming: list[dict]) -> ReplyResult:
-    """Синхронная функция (вызывать через asyncio.to_thread)."""
-    prompt = build_prompt(contact, incoming)
-    last_own = cdb.last_message(contact["id"], "me")
-    last_text = last_own["content"] if last_own else None
+def generate_reply(
+    contact: dict, incoming: list[dict], sim_history: list[dict] | None = None
+) -> ReplyResult:
+    """Синхронная функция (вызывать через asyncio.to_thread). sim_history — только для симулятора."""
+    prompt = build_prompt(contact, incoming, sim_history=sim_history)
+    if sim_history:
+        own = [m for m in sim_history if m["role"] == "me"]
+        last_text = own[-1]["content"] if own else None
+    else:
+        last_own = cdb.last_message(contact["id"], "me")
+        last_text = last_own["content"] if last_own else None
     last_error = "неизвестная ошибка"
     patterns = cdb.get_patterns(contact["id"], only_enabled=True)
     global_patterns = cdb.get_patterns(cdb.GLOBAL, only_enabled=True)

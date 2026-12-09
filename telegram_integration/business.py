@@ -54,7 +54,13 @@ class TelegramTransport:
 
     async def mark_read(self, contact: dict, message_id: int | None) -> None:
         reader = getattr(self.bot, "read_business_message", None)
-        if reader is None or message_id is None:
+        if message_id is None:
+            return
+        if reader is None:
+            await self._warn_read_failed(
+                "эта версия python-telegram-bot не умеет отмечать сообщения прочитанными "
+                "(нужна 22.3 или новее: python -m pip install -U python-telegram-bot)"
+            )
             return
         try:
             await reader(
@@ -62,8 +68,23 @@ class TelegramTransport:
                 chat_id=int(contact["tg_chat_id"]),
                 message_id=int(message_id),
             )
-        except Exception as exc:  # noqa: BLE001 — нужное право могло быть не выдано
-            log.info("Не удалось отметить сообщение прочитанным: %s", exc)
+        except Exception as exc:  # noqa: BLE001 — чаще всего у бота нет права читать сообщения
+            await self._warn_read_failed(str(exc))
+
+    async def _warn_read_failed(self, reason: str) -> None:
+        """Без «прочитано» собеседник видит ответ раньше галочек, поэтому сообщаем владельцу (один раз)."""
+        log.warning("Не удалось отметить сообщение прочитанным: %s", reason)
+        if getattr(self, "_read_warned", False):
+            return
+        self._read_warned = True
+        try:
+            await self.notify_text(
+                "⚠️ Не получается отметить сообщения прочитанными, из-за этого «время игнора» не работает: "
+                f"{reason}\n\nПроверь: Настройки Telegram → Telegram Business → Чат-боты → этот бот → "
+                "право «Читать сообщения» должно быть включено."
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось предупредить владельца про «прочитано»")
 
     async def download_file(self, file_id: str) -> bytes:
         """Скачивает файл (голосовое/кружок) по file_id. Боту доступны файлы до 20 МБ."""

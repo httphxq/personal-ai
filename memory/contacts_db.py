@@ -641,6 +641,44 @@ def get_facts_for(contact_id: int) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def get_all_facts() -> list[dict]:
+    """Все факты/«моменты» всех контактов одним списком (сначала новые), с именем контакта."""
+    with get_connection() as con:
+        rows = con.execute(
+            "SELECT f.id AS id, f.contact_id AS contact_id, c.name AS contact_name, "
+            "f.category AS category, f.fact AS fact, f.source AS source, f.created_at AS created_at "
+            "FROM contact_facts f LEFT JOIN contacts c ON c.id = f.contact_id "
+            "ORDER BY f.id DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_fact(fact_id: int) -> dict | None:
+    with get_connection() as con:
+        row = execute(
+            con,
+            "SELECT f.id AS id, f.contact_id AS contact_id, c.name AS contact_name, "
+            "f.category AS category, f.fact AS fact, f.source AS source, f.created_at AS created_at "
+            "FROM contact_facts f LEFT JOIN contacts c ON c.id = f.contact_id WHERE f.id=?",
+            (int(fact_id),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def update_fact_text(fact_id: int, text: str) -> bool:
+    """Правка текста факта по его id (без указания контакта). False, если факта уже нет."""
+    current = get_fact(fact_id)
+    if not current:
+        return False
+    return update_fact(current["contact_id"], current["id"], text)
+
+
+def delete_fact_by_id(fact_id: int) -> bool:
+    with get_connection() as con:
+        cur = execute(con, "DELETE FROM contact_facts WHERE id=?", (int(fact_id),))
+    return cur.rowcount > 0
+
+
 def delete_fact_for(contact_id: int, fact_id: int) -> bool:
     with get_connection() as con:
         cur = execute(

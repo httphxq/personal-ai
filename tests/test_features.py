@@ -166,7 +166,7 @@ def test_trim_keeps_last_n_and_saves_facts_first(tmp_path, monkeypatch):
     assert trim.trim_contact_history(cid, keep=300, extract=extract) == 0
 
 
-def test_trim_does_nothing_if_extraction_fails(tmp_path, monkeypatch):
+def test_trim_is_hard_cap_even_if_extraction_fails(tmp_path, monkeypatch):
     from ai import trim
 
     setup_db(tmp_path, monkeypatch)
@@ -176,8 +176,8 @@ def test_trim_does_nothing_if_extraction_fails(tmp_path, monkeypatch):
     def broken(contact, msgs):
         raise RuntimeError("модель недоступна")
 
-    assert trim.trim_contact_history(cid, keep=300, extract=broken) == 0
-    assert cdb.count_messages(cid) == 305  # ничего не потеряно
+    assert trim.trim_contact_history(cid, keep=300, extract=broken) == 5
+    assert cdb.count_messages(cid) == 300  # лимит жёсткий: больше 300 не бывает
 
 
 def test_trim_skips_extraction_for_imported_and_already_seen(tmp_path, monkeypatch):

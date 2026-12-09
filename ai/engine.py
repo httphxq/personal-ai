@@ -48,6 +48,8 @@ class ChatState:
     handed_off_upto: int = 0
     immediate: bool = False  # «общаться сейчас»: один раз пропускаем время игнора
     wake: bool = False  # «подъём»: читаем и отвечаем без пауз, только на эту пачку сообщений
+    read_task: asyncio.Task | None = None  # отдельный таймер «прочитано» (не зависит от генерации ответа)
+    read_upto: int = 0  # id последнего сообщения контакта, которое уже отмечено прочитанным
     sent: deque = field(default_factory=lambda: deque(maxlen=40))  # (message_id, text, time)
 
 
@@ -97,6 +99,13 @@ class AutoReplyEngine:
         for st in self.states.values():
             if st.task and not st.task.done() and st.phase != "sending":
                 st.task.cancel()
+            self._cancel_read(st)
+
+    @staticmethod
+    def _cancel_read(st: ChatState):
+        if st.read_task and not st.read_task.done():
+            st.read_task.cancel()
+        st.read_task = None
 
     # ------------------------------------------------------------ отбой / подъём
 
@@ -167,6 +176,7 @@ class AutoReplyEngine:
         if not self.can_reply(contact):
             return
         st = self.state(contact_id)
+        self._schedule_read(contact, st)
         if not self._cancel_pending(st):
             return  # идёт отправка по частям — после неё обработка перезапустится
         self._start(contact_id)
@@ -179,6 +189,7 @@ class AutoReplyEngine:
         cdb.update_contact(contact_id, last_owner_activity_at=cdb.ts())
         self.schedule_cap(contact_id)
         st = self.state(contact_id)
+        self._cancel_read(st)
         if st.task and not st.task.done() and st.phase != "sending":
             st.task.cancel()
         return True
@@ -249,7 +260,7 @@ class AutoReplyEngine:
         if last_in_id <= st.handed_off_upto:
             return  # на это уже передали владельцу
         if st.wake:
-            await self.transport.mark_read(contact, incoming[-1].get("tg_message_id"))
+            await self._mark_read(contact, st, incoming[-1])
 
         incoming = await self._transcribe_pending(contact, st, incoming)
         if incoming is None:
@@ -297,7 +308,7 @@ class AutoReplyEngine:
         if not st.wake:
             if not ignore:
                 await self.sleep(humanize.read_delay(cdb.get_stats(contact), self.rng))
-            await self.transport.mark_read(contact, incoming[-1].get("tg_message_id"))
+            await self._mark_read(contact, st, incoming[-1])
 
         st.phase = "generating"
         result = await asyncio.to_thread(self.generate, contact, incoming)
@@ -342,6 +353,50 @@ class AutoReplyEngine:
 
         await self._send_parts(contact, st, result.parts)
         self.spawn(self._maybe_update_memory(contact_id))
+
+    # ------------------------------------------------------------ «прочитано»
+
+    async def _mark_read(self, contact: dict, st: ChatState, message: dict):
+        """Отмечает сообщение прочитанным один раз (повторные вызовы для того же сообщения ничего не делают)."""
+        if message["id"] <= st.read_upto:
+            return
+        st.read_upto = message["id"]
+        await self.transport.mark_read(contact, message.get("tg_message_id"))
+
+    def _schedule_read(self, contact: dict, st: ChatState):
+        """«Время игнора» отсчитывается от прихода сообщения и не зависит от дебаунса, генерации и печати.
+
+        Раньше «прочитано» ставилось внутри общего конвейера — после ожидания пачки, проверок и обращений
+        к базе, поэтому реальная задержка была заметно больше выбранной. Теперь у чата есть свой таймер.
+        """
+        ignore = int(contact.get("read_delay_seconds") or 0)
+        if not ignore or st.wake or st.immediate:
+            return  # без времени игнора читает конвейер (по твоему обычному ритму)
+        if st.read_task and not st.read_task.done():
+            return  # таймер уже идёт: на срабатывании он прочитает самое свежее сообщение
+        incoming = cdb.get_unanswered(contact["id"])
+        if not incoming or self._is_handoff_topic(contact, incoming):
+            return  # деньги/интим/здоровье/«ты бот?» бот сразу передаёт тебе и сам не читает
+        delay = self._ignore_remaining(incoming, ignore)
+        task = asyncio.create_task(self._read_later(contact["id"], st, delay))
+        st.read_task = task
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _read_later(self, contact_id: int, st: ChatState, delay: float):
+        await self.sleep(delay)
+        contact = cdb.get_contact(contact_id)
+        if not self.can_reply(contact):
+            return
+        incoming = cdb.get_unanswered(contact_id)
+        if not incoming or self._is_handoff_topic(contact, incoming):
+            return
+        await self._mark_read(contact, st, incoming[-1])
+
+    @staticmethod
+    def _is_handoff_topic(contact: dict, incoming: list[dict]) -> bool:
+        real_text = "\n".join(m["content"] for m in incoming if not is_placeholder(m["content"]))
+        return bool(real_text.strip()) and should_handoff(classify_message(real_text), contact["mode"])
 
     # ------------------------------------------------------------ лимит, голосовые
 

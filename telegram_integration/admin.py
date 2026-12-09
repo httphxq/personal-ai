@@ -23,13 +23,13 @@ from ai.engine import AutoReplyEngine
 from config import ADMIN_TELEGRAM_ID
 from importer.telegram_html import ImportError_, ParsedChat, parse_export, set_owner, to_db_items
 from memory import contacts_db as cdb
-from telegram_integration import stoppable
+from telegram_integration import simulator, stoppable
 from telegram_integration.business import current_bc_id, flush_pending_first, link_new_chat, split_text
 
 log = logging.getLogger("admin")
 
 MAX_BOT_FILE = 20 * 1024 * 1024
-CALLBACK_PATTERN = r"^(ct|md|pf|rb|pt|pa|pd|pg|mm|mf|fd|cl|rv|ln|nc|ig|im|io|gp|dc|dc2|lk|go|rl|rd|nt):"
+CALLBACK_PATTERN = r"^(ct|md|pf|rb|pt|pa|pd|pg|mm|mf|fd|cl|rv|ln|nc|ig|im|io|gp|dc|dc2|lk|go|rl|rd|nt|am|sm):"
 LIMIT_PRESETS = (5, 10, 20, 40)
 
 GLOBAL_HINT = (
@@ -56,6 +56,8 @@ HELP_TEXT = (
     "⏸ Пауза — ничего не отправляю.\n\n"
     "Команды:\n"
     "/contacts — контакты и режимы\n"
+    "/allmemory — память обо всех: все факты единым списком, можно править текст и удалять\n"
+    "/sim — симулятор: переписывайся с ботом как с контактом и смотри, что он ответит; /stopsim — закончить\n"
     "/pattern <id> <текст> — добавить паттерн контакту\n"
     "/style — общие паттерны для всех чатов (характер, когда можно грубить, словечки); /pattern 0 <текст> — добавить\n"
     "/limit <id> <число|default> — лимит автоответов в час для чата\n"
@@ -91,6 +93,37 @@ async def send_long(target_message, text: str, **kwargs):
     chunks = split_text(text)
     for i, chunk in enumerate(chunks):
         await target_message.reply_text(chunk, **(kwargs if i == len(chunks) - 1 else {}))
+
+
+# ---------------------------------------------------------------- главное меню (кнопки внизу)
+
+MENU_MEMORY = "🧠 Память обо всех"
+MENU_SIM = "🎭 Симулятор"
+MENU_CONTACTS = "👥 Контакты"
+MENU_BUTTONS = (MENU_MEMORY, MENU_SIM, MENU_CONTACTS)
+
+
+def main_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(MENU_MEMORY), KeyboardButton(MENU_SIM)], [KeyboardButton(MENU_CONTACTS)]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+async def handle_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Нажатие кнопки главного меню. True, если текст был такой кнопкой."""
+    text = (update.message.text or "").strip()
+    if text not in MENU_BUTTONS:
+        return False
+    context.user_data.pop("await", None)
+    if text == MENU_MEMORY:
+        await cmd_allmemory(update, context)
+    elif text == MENU_SIM:
+        await cmd_sim(update, context)
+    else:
+        await cmd_contacts(update, context)
+    return True
 
 
 # ---------------------------------------------------------------- карточки
@@ -191,12 +224,17 @@ def contacts_list_view() -> tuple[str, InlineKeyboardMarkup]:
         InlineKeyboardButton("☀️ Подъём", callback_data="nt:0"),
     ]
     style_row = [InlineKeyboardButton("🌐 Общие паттерны (для всех чатов)", callback_data="pt:0")]
+    tools_rows = [
+        [InlineKeyboardButton(MENU_MEMORY, callback_data="am:p:0")],
+        [InlineKeyboardButton(MENU_SIM, callback_data="sm:l")],
+    ]
     if not contacts:
         return (
             head + "\n\nПока пусто. Пришли HTML-экспорт переписки (.html или .zip) — создам контакт.",
             InlineKeyboardMarkup([
                 night_row,
                 style_row,
+                *tools_rows,
                 [InlineKeyboardButton("Общая пауза" if not paused else "Снять общую паузу", callback_data=f"gp:{0 if paused else 1}")],
             ]),
         )
@@ -206,6 +244,7 @@ def contacts_list_view() -> tuple[str, InlineKeyboardMarkup]:
     ]
     rows.append(night_row)
     rows.append(style_row)
+    rows.extend(tools_rows)
     rows.append(
         [InlineKeyboardButton("▶️ Снять общую паузу" if paused else "⛔ Общая пауза", callback_data=f"gp:{0 if paused else 1}")]
     )
@@ -218,7 +257,7 @@ def contacts_list_view() -> tuple[str, InlineKeyboardMarkup]:
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None:
         return
-    await update.message.reply_text(HELP_TEXT)
+    await update.message.reply_text(HELP_TEXT, reply_markup=main_menu_keyboard())
 
 
 async def cmd_contacts(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -410,6 +449,13 @@ async def handle_awaited_text(update: Update, context: ContextTypes.DEFAULT_TYPE
         elif kind == "fact":
             cdb.add_fact(ref, "от владельца", text, "owner")
             await update.message.reply_text("Запомнила ✅")
+        elif kind == "edit_fact":
+            page = int(pending.get("page", 0))
+            back = InlineKeyboardMarkup([[InlineKeyboardButton("🧠 К списку памяти", callback_data=f"am:p:{page}")]])
+            if cdb.update_fact_text(ref, text):
+                await update.message.reply_text("Готово ✅ Текст факта обновлён.", reply_markup=back)
+            else:
+                await update.message.reply_text("Этого факта уже нет — возможно, его удалили.", reply_markup=back)
         elif kind == "rate_limit":
             if not text.isdigit():
                 raise ValueError("Нужно целое число, например 15.")
@@ -978,7 +1024,7 @@ async def on_users_shared(update: Update, context: ContextTypes.DEFAULT_TYPE):
     contact = cdb.get_contact(contact_id) if contact_id else None
     if not contact:
         await message.reply_text(
-            "Открой карточку контакта и нажми «Привязать чат» ещё раз.", reply_markup=ReplyKeyboardRemove()
+            "Открой карточку контакта и нажми «Привязать чат» ещё раз.", reply_markup=main_menu_keyboard()
         )
         return
     user = message.users_shared.users[0]
@@ -1001,7 +1047,7 @@ async def on_users_shared(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     if not bc_id:
         note += "\nБизнес-подключение пока не вижу: отвечать смогу после первого сообщения от этого человека."
-    await message.reply_text(note, reply_markup=ReplyKeyboardRemove())
+    await message.reply_text(note, reply_markup=main_menu_keyboard())
     fresh = cdb.get_contact(contact["id"])
     await message.reply_text(contact_card_text(fresh), reply_markup=contact_card_keyboard(fresh))
 
@@ -1050,7 +1096,138 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = "⏹ Отменила ожидание ввода."
     else:
         text = "Сейчас нет команд, которые можно остановить."
-    await update.message.reply_text(text, reply_markup=ReplyKeyboardRemove() if linking else None)
+    await update.message.reply_text(text, reply_markup=main_menu_keyboard() if linking else None)
+
+
+# ---------------------------------------------------------------- память обо всех
+
+MEM_PAGE_SIZE = 6
+_SOURCE_TAGS = {"import": "📥", "auto": "🤖", "owner": "✍️"}
+
+
+def _short(text: str, limit: int = 260) -> str:
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def all_memory_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    """Все факты всех контактов единым списком (сначала новые), у каждого подпись — чей это факт."""
+    facts = cdb.get_all_facts()
+    total = len(facts)
+    pages = max(1, -(-total // MEM_PAGE_SIZE))
+    page = min(max(0, int(page)), pages - 1)
+    chunk = facts[page * MEM_PAGE_SIZE : (page + 1) * MEM_PAGE_SIZE]
+    lines = [
+        f"🧠 Память обо всех · {total} шт. · стр. {page + 1}/{pages}",
+        f"✏️ — изменить текст, 🗑 — удалить. На каждого человека хранится до {cdb.MAX_FACTS} моментов, старые удаляются.",
+        "",
+    ]
+    rows = []
+    if not chunk:
+        lines.append("Пока пусто.")
+    for number, f in enumerate(chunk, 1):
+        name = f.get("contact_name") or "без контакта"
+        tag = _SOURCE_TAGS.get(f["source"], "•")
+        lines.append(f"{number}. 👤 {name} {tag}\n[{f['category']}] {_short(f['fact'])}")
+        rows.append(
+            [
+                InlineKeyboardButton(f"✏️ {number}", callback_data=f"am:e:{f['id']}:{page}"),
+                InlineKeyboardButton(f"🗑 {number}", callback_data=f"am:d:{f['id']}:{page}"),
+            ]
+        )
+    lines.append("\n📥 из импорта · 🤖 из живой переписки · ✍️ от тебя")
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"am:p:{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"am:p:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("⬅️ Контакты", callback_data="cl:0")])
+    return "\n".join(lines)[:4000], InlineKeyboardMarkup(rows)
+
+
+async def cmd_allmemory(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text, kb = await asyncio.to_thread(all_memory_view, 0)
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+async def cb_all_memory(query, context, args):
+    action = args[0] if args else "p"
+    page = int(args[-1]) if len(args) > 1 and args[-1].lstrip("-").isdigit() else 0
+    if action == "e":  # изменить текст
+        fact = await asyncio.to_thread(cdb.get_fact, int(args[1]))
+        if not fact:
+            await query.message.reply_text("Этого факта уже нет.")
+        else:
+            context.user_data["await"] = {"kind": "edit_fact", "id": fact["id"], "page": page}
+            await query.message.reply_text(
+                f"✏️ Факт про «{fact.get('contact_name') or 'без контакта'}» сейчас:\n\n{fact['fact']}\n\n"
+                "Пришли новый текст одним сообщением (можно скопировать этот и поправить). /cancel — отмена."
+            )
+            return
+    elif action == "d":  # спросить подтверждение
+        fact = await asyncio.to_thread(cdb.get_fact, int(args[1]))
+        if fact:
+            kb = InlineKeyboardMarkup(
+                [[
+                    InlineKeyboardButton("🗑 Да, удалить", callback_data=f"am:y:{fact['id']}:{page}"),
+                    InlineKeyboardButton("Отмена", callback_data=f"am:p:{page}"),
+                ]]
+            )
+            await query.edit_message_text(
+                f"Удалить факт про «{fact.get('contact_name') or 'без контакта'}»?\n\n{_short(fact['fact'], 600)}",
+                reply_markup=kb,
+            )
+            return
+    elif action == "y":  # удалить
+        await asyncio.to_thread(cdb.delete_fact_by_id, int(args[1]))
+    text, kb = await asyncio.to_thread(all_memory_view, page)
+    await query.edit_message_text(text, reply_markup=kb)
+
+
+# ---------------------------------------------------------------- симулятор
+
+
+def _sim_picker() -> tuple:
+    contacts = cdb.list_contacts()
+    if not contacts:
+        return "Пока нет контактов: пришли HTML-экспорт переписки — создам контакт, и можно будет симулировать.", None
+    rows = [[InlineKeyboardButton(f"🎭 {c['name']}", callback_data=f"sm:s:{c['id']}")] for c in contacts]
+    rows.append([InlineKeyboardButton("⬅️ Контакты", callback_data="cl:0")])
+    return "С кем симулировать переписку? Я буду отвечать так, как отвечаю этому человеку.", InlineKeyboardMarkup(rows)
+
+
+async def cmd_sim(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text, kb = await asyncio.to_thread(_sim_picker)
+    await update.message.reply_text(text, reply_markup=kb)
+
+
+async def cmd_stopsim(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if simulator.end(context):
+        await update.message.reply_text("🎭 Симулятор выключен. Дальше я снова работаю как обычно.", reply_markup=main_menu_keyboard())
+    else:
+        await update.message.reply_text("Симулятор и так не включён. Запустить: /sim", reply_markup=main_menu_keyboard())
+
+
+async def cb_sim(query, context, args):
+    action = args[0] if args else "l"
+    if action == "l":
+        text, kb = await asyncio.to_thread(_sim_picker)
+        await query.message.reply_text(text, reply_markup=kb)
+    elif action == "s":
+        contact = await asyncio.to_thread(cdb.get_contact, int(args[1]))
+        if not contact:
+            await query.message.reply_text("Контакт не найден.")
+            return
+        simulator.begin(context, contact)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⏹ Закончить симулятор", callback_data="sm:x")]])
+        await query.message.reply_text(simulator.intro_text(contact), reply_markup=kb)
+    elif action == "x":
+        done = simulator.end(context)
+        await query.message.reply_text(
+            "🎭 Симулятор выключен." if done else "Симулятор и так не включён.", reply_markup=main_menu_keyboard()
+        )
 
 
 CALLBACK_NAMES = {
@@ -1058,6 +1235,7 @@ CALLBACK_NAMES = {
     "cl": "список контактов",
     "pf": "просмотр профиля",
     "mm": "просмотр памяти",
+    "am": "память обо всех",
     "pt": "просмотр паттернов",
     "rb": "перестройка профиля",
     "im": "смена ролей и перестройка профиля",
@@ -1100,4 +1278,6 @@ CALLBACKS = {
     "rl": cb_rate_limit,
     "rd": cb_read_delay,
     "nt": cb_night,
+    "am": cb_all_memory,
+    "sm": cb_sim,
 }

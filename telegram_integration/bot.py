@@ -15,7 +15,7 @@ from config import TELEGRAM_BOT_TOKEN, ADMIN_TELEGRAM_ID
 from memory.database import init_db, resolve_draft
 from ai.agent import process_message
 from ai.engine import AutoReplyEngine
-from telegram_integration import admin, stoppable
+from telegram_integration import admin, simulator, stoppable
 from telegram_integration.business import TelegramTransport, on_any_update
 
 
@@ -36,7 +36,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    await update.message.reply_text(admin.HELP_TEXT)
+    await update.message.reply_text(admin.HELP_TEXT, reply_markup=admin.main_menu_keyboard())
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -51,10 +51,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if update.message.text == admin.CANCEL_LINK:
         context.user_data.pop("link_contact", None)
-        await update.message.reply_text("Ок, не привязываю.", reply_markup=ReplyKeyboardRemove())
+        await update.message.reply_text("Ок, не привязываю.", reply_markup=admin.main_menu_keyboard())
+        return
+
+    if await admin.handle_menu_button(update, context):
         return
 
     if await admin.handle_awaited_text(update, context):
+        return
+
+    if await simulator.handle_text(update, context):  # режим симулятора: отвечаем сразу, без пауз
         return
 
     incoming = update.message.text or ""
@@ -188,6 +194,9 @@ def create_application() -> Application:
     application.add_handler(CommandHandler("style", admin.cmd_style, filters=admin_only))
     application.add_handler(CommandHandler("limit", admin.cmd_limit, filters=admin_only))
     application.add_handler(CommandHandler("delay", admin.cmd_delay, filters=admin_only))
+    application.add_handler(CommandHandler(["allmemory", "memory_all"], stoppable.wrap("память обо всех", admin.cmd_allmemory), filters=admin_only))
+    application.add_handler(CommandHandler("sim", admin.cmd_sim, filters=admin_only))
+    application.add_handler(CommandHandler("stopsim", admin.cmd_stopsim, filters=admin_only))
 
     application.add_handler(
         CallbackQueryHandler(handle_decision, pattern=r"^(approve|reject):\d+$")

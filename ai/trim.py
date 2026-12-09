@@ -1,7 +1,8 @@
 """Обрезка истории: хранится только MAX_STORED_MESSAGES последних сообщений контакта.
 
 Перед удалением из старых сообщений вытаскиваются важные факты (они лежат отдельно и не удаляются).
-Если извлечь факты не удалось, сообщения остаются до следующей попытки — ничего не теряется молча.
+Лимит жёсткий: если модель недоступна и факты вытащить не вышло, старые сообщения всё равно удаляются
+(в лог пишется предупреждение) — в базе никогда не бывает больше лимита сообщений на контакт.
 """
 import logging
 
@@ -47,6 +48,10 @@ def trim_contact_history(contact_id: int, keep: int | None = None, extract=None)
             for start in range(0, len(unseen), CHUNK):
                 save_facts(contact_id, extract(contact, unseen[start : start + CHUNK]))
         except Exception:  # noqa: BLE001
-            log.exception("Не удалось выделить факты перед обрезкой истории (контакт %s)", contact_id)
-            return 0
+            log.warning(
+                "Не удалось выделить факты перед обрезкой истории (контакт %s): "
+                "старые сообщения всё равно удаляются, лимит жёсткий",
+                contact_id,
+                exc_info=True,
+            )
     return cdb.delete_messages(contact_id, [m["id"] for m in overflow])
