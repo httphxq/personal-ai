@@ -40,6 +40,11 @@ def is_placeholder(text: str) -> bool:
     return t.startswith("[") and t.endswith("]") and "\n" not in t
 
 
+def _has_voice(incoming: list[dict]) -> bool:
+    """В пачке есть голосовое или кружок."""
+    return any(m.get("media_kind") in ("voice", "video_note") for m in incoming)
+
+
 @dataclass
 class ChatState:
     task: asyncio.Task | None = None
@@ -275,8 +280,10 @@ class AutoReplyEngine:
             await self._handoff(contact, st, None, "media", "", incoming)
             return
 
+        # Голосовые и кружки не проходят «запреты» (деньги, интим, здоровье...): отвечаем как на обычный чат.
+        has_voice = _has_voice(incoming)
         category = classify_message(real_text)
-        if should_handoff(category, contact["mode"]):
+        if not has_voice and should_handoff(category, contact["mode"]):
             await self._handoff(contact, st, None, category, "", incoming)
             return
 
@@ -323,7 +330,10 @@ class AutoReplyEngine:
         if result.error:
             await self._handoff(contact, st, None, "model_error", result.error, incoming)
             return
-        if result.risk != "none":
+        # Для голосовых/кружков риск-проверка модели не останавливает ответ; исключение — если в ответ
+        # проскочило упоминание ИИ/бота (это защита от раскрытия, а не тема сообщения).
+        leaked_ai = result.risk == "critical" and "ИИ/бота" in result.reason
+        if result.risk != "none" and (not has_voice or leaked_ai):
             is_identity = "identity" in result.reason.lower()
             critical = result.risk == "critical"
             if contact["mode"] != "auto" or critical:
@@ -332,14 +342,6 @@ class AutoReplyEngine:
                     contact, st, "\n".join(result.parts), category, result.reason, incoming
                 )
                 return
-
-        if has_media and not result.enough_context:
-            # Голосовое/кружок без понятного контекста: человеку не отвечаем, тебе даём знать.
-            await self._handoff(
-                contact, st, "\n".join(result.parts), "no_context",
-                "ответ не отправлен; черновик ниже — на твоё усмотрение", incoming,
-            )
-            return
 
         if has_media and not st.wake:
             # Имитация «прослушала»: не отвечаем раньше, чем закончилось бы голосовое/кружок.
@@ -395,6 +397,8 @@ class AutoReplyEngine:
 
     @staticmethod
     def _is_handoff_topic(contact: dict, incoming: list[dict]) -> bool:
+        if _has_voice(incoming):
+            return False
         real_text = "\n".join(m["content"] for m in incoming if not is_placeholder(m["content"]))
         return bool(real_text.strip()) and should_handoff(classify_message(real_text), contact["mode"])
 

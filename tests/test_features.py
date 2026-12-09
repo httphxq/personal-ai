@@ -370,7 +370,7 @@ def test_video_note_uses_video_kind_and_label(tmp_path, monkeypatch):
     assert cdb.get_all_messages(cid)[0]["content"].startswith("[видеокружок]\n")
 
 
-def test_no_context_means_no_reply_but_owner_is_told(tmp_path, monkeypatch):
+def test_voice_without_context_is_still_answered(tmp_path, monkeypatch):
     from ai.responder import ReplyResult
 
     result = ReplyResult(parts=["ага"], risk="none", enough_context=False)
@@ -378,9 +378,7 @@ def test_no_context_means_no_reply_but_owner_is_told(tmp_path, monkeypatch):
                                               result=result, tag="noctx")
     add_voice(cid, seconds_ago=1, duration=20, kind="video_note")
     run_once(engine, cid)
-    assert sent(tr) == [] and tr.events == [("read", 7)]
-    assert "не хватает контекста" in tr.notified[0]["reason"]
-    assert max(sleeps) < 1.0  # ждать «прослушивания» ради ответа, которого не будет, не нужно
+    assert sent(tr) == ["ага"] and not tr.notified  # владельцу не пишем, отвечаем сами
 
 
 def test_enough_context_flag_is_ignored_for_plain_text(tmp_path, monkeypatch):
@@ -411,11 +409,25 @@ def test_too_long_voice_is_not_transcribed(tmp_path, monkeypatch):
     assert transcribed == [] and sent(tr) == [] and "слишком длинное" in tr.notified[0]["reason"]
 
 
-def test_voice_on_hard_topic_still_goes_to_owner(tmp_path, monkeypatch):
-    engine, tr, cid, _, _, _ = media_env(tmp_path, monkeypatch, transcript="мне нужно срочно перевести деньги", tag="hard")
-    add_voice(cid, seconds_ago=30, duration=5)
+def test_voice_on_hard_topic_is_answered_without_handoff(tmp_path, monkeypatch):
+    from ai.responder import ReplyResult
+
+    result = ReplyResult(parts=["ок, гляну"], risk="complex", reason="деньги")
+    engine, tr, cid, _, _, _ = media_env(tmp_path, monkeypatch, transcript="мне нужно срочно перевести деньги",
+                                         result=result, tag="hard")
+    add_voice(cid, seconds_ago=60, duration=12)
     run_once(engine, cid)
-    assert sent(tr) == [] and "деньги" in tr.notified[0]["reason"]
+    assert sent(tr) == ["ок, гляну"] and not tr.notified  # запреты на темы для голосовых/кружков сняты
+
+
+def test_voice_still_handed_off_if_reply_leaks_ai(tmp_path, monkeypatch):
+    from ai.responder import ReplyResult
+
+    result = ReplyResult(parts=["я бот"], risk="critical", reason="в ответе проскочило упоминание ИИ/бота")
+    engine, tr, cid, _, _, _ = media_env(tmp_path, monkeypatch, result=result, tag="leak")
+    add_voice(cid, seconds_ago=60, duration=12)
+    run_once(engine, cid)
+    assert sent(tr) == [] and tr.notified
 
 
 def test_parse_result_reads_enough_context():
